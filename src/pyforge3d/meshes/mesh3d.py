@@ -39,9 +39,10 @@ class Mesh3D:
         face_uvs: Sequence[np.ndarray | Sequence[Sequence[float]] | None] | None = None,
         alpha: int = 255,
     ) -> None:
-        self.vertices: np.ndarray = np.asarray(vertices, dtype=np.float32)
-        if self.vertices.ndim != 2 or self.vertices.shape[1] != 3:
-            raise ValueError("Mesh3D vertices must have shape (N, 3).")
+        self._vertices: np.ndarray = np.empty((0, 3), dtype=np.float32)
+        self._local_radius: float = 0.0
+        self._local_max_abs: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self.vertices = vertices  # type: ignore[assignment]
 
         self.faces: list[tuple[int, ...]] = [tuple(int(idx) for idx in f) for f in faces if len(f) >= 3]
         num_faces = len(self.faces)
@@ -101,9 +102,45 @@ class Mesh3D:
                 for i in range(num_faces)
             ]
 
+    @property
+    def vertices(self) -> np.ndarray:
+        return self._vertices
+
+    @vertices.setter
+    def vertices(self, value: np.ndarray | Sequence[Sequence[float]]) -> None:
+        arr = np.asarray(value, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != 3:
+            raise ValueError("Mesh3D vertices must have shape (N, 3).")
+        self._vertices = arr
+        self.update_bounds()
+
+    def update_bounds(self) -> None:
+        """Recompute cached local bounding sphere radius and axis-aligned extents."""
+        if len(self._vertices) > 0:
+            self._local_radius = float(np.sqrt(np.max(np.sum(self._vertices * self._vertices, axis=1))))
+            abs_v = np.abs(self._vertices)
+            self._local_max_abs = (
+                float(abs_v[:, 0].max()),
+                float(abs_v[:, 1].max()),
+                float(abs_v[:, 2].max()),
+            )
+        else:
+            self._local_radius = 0.0
+            self._local_max_abs = (0.0, 0.0, 0.0)
+
+    def get_world_bounding_radius(self) -> float:
+        """Compute conservative world-space bounding sphere radius from scaled local vertices."""
+        sx = abs(self.transform.scale_x)
+        sy = abs(self.transform.scale_y)
+        sz = abs(self.transform.scale_z)
+        r_iso = max(sx, sy, sz) * self._local_radius
+        mx, my, mz = self._local_max_abs
+        r_box = math.sqrt((mx * sx) ** 2 + (my * sy) ** 2 + (mz * sz) ** 2)
+        return min(r_iso, r_box)
+
     def get_world_vertices(self) -> np.ndarray:
         """Return (V, 3) vertices transformed into world space."""
-        return self.transform.apply_to_vertices(self.vertices)
+        return self.transform.apply_to_vertices(self._vertices)
 
     def set_color(self, color: tuple[int, int, int]) -> None:
         rgb = np.array([int(color[0]), int(color[1]), int(color[2])], dtype=np.float32)
@@ -432,9 +469,9 @@ class Primitives:
             t0, t1 = n_seg + j, n_seg + nj
             faces.append((b0, t0, t1, b1))
 
-        # Top & bottom caps
-        top_ring = tuple(n_seg + j for j in range(n_seg))
-        bot_ring = tuple(j for j in reversed(range(n_seg)))
+        # Top & bottom caps (outward-facing winding)
+        top_ring = tuple(n_seg + j for j in reversed(range(n_seg)))
+        bot_ring = tuple(j for j in range(n_seg))
         faces.append(top_ring)
         faces.append(bot_ring)
 

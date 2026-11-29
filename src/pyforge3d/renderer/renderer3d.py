@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 import numpy as np
 import pygame
 from ..camera.camera3d import Camera3D
@@ -471,7 +472,7 @@ class Renderer3D:
                 mdx = tr_m.x - cam_xf
                 mdy = tr_m.y - cam_yf
                 mdz = tr_m.z - cam_zf
-                m_rad = max(abs(tr_m.scale_x), abs(tr_m.scale_y), abs(tr_m.scale_z)) * 2.2
+                m_rad = mesh.get_world_bounding_radius() + 0.05
                 mcz = mdx * vm02 + mdy * vm12 + mdz * vm22
                 if mcz + m_rad < near_z or mcz - m_rad > far_z:
                     continue
@@ -559,7 +560,7 @@ class Renderer3D:
                         else:
                             poly_c = clip_polygon_near_plane(poly_c, near_z)
                         nv_out = len(poly_c)
-                        if nv_out < 3 or nv_out > 8:
+                        if nv_out < 3:
                             continue
                         d_val = float(np.linalg.norm(poly_c.mean(axis=0)))
                         z_s = np.maximum(poly_c[:, 2], near_safe)
@@ -732,9 +733,18 @@ class Renderer3D:
         fb_arr = np.frombuffer(surf_buf, dtype=np.uint8)
         fb_ptr = fb_arr.ctypes.data
         try:
-            # Pass 1: ALL Visible Voxel Chunks (Transform + Cull + Light + Clip + Multi-Threaded Band Z-Buffer!)
+            if mesh_tr_polys:
+                straddle_tr.extend(mesh_tr_polys)
+            has_scene_draw = bool(mesh_polys or straddle_tr)
+
+            # Pass 1: Visible Voxel Chunks (opaque pass only if Scene3D/decals are present, so opaque meshes precede translucent voxels)
             if n_chunks > 0:
-                drawn_voxels = NATIVE_LIB.pf3d_render_voxel_chunks(
+                render_chunks_fn = (
+                    NATIVE_LIB.pf3d_render_voxel_chunks_opaque
+                    if has_scene_draw
+                    else NATIVE_LIB.pf3d_render_voxel_chunks
+                )
+                drawn_voxels = render_chunks_fn(
                     fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
                     int(n_chunks),
                     self._c_quads.ctypes.data,
@@ -780,10 +790,34 @@ class Renderer3D:
                         a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
                     )
 
-            # Pass 3: Translucent Meshes & Voxel Block Overlays / Decals (mining cracks, runes)
-            if mesh_tr_polys:
-                straddle_tr.extend(mesh_tr_polys)
-            if straddle_tr:
+            # Pass 3: Translucent Voxels, Translucent Meshes & Voxel Block Overlays (interleaved far-to-near)
+            if n_chunks > 0 and has_scene_draw:
+                tr_cursor = 0
+                if straddle_tr:
+                    straddle_tr.sort(key=lambda e: e[0], reverse=True)
+                    for d_val, px_a, py_a, iz_a, u_a, v_a, nv, tid, sh, ff, sr, sg, sb, alp in straddle_tr:
+                        tr_cursor = int(
+                            NATIVE_LIB.pf3d_render_voxel_translucent_range(
+                                fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                                a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr,
+                                tr_cursor, float(d_val),
+                            )
+                        )
+                        NATIVE_LIB.pf3d_rasterize_polygon(
+                            fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                            px_a.ctypes.data, py_a.ctypes.data, iz_a.ctypes.data,
+                            u_a.ctypes.data if u_a is not None else 0,
+                            v_a.ctypes.data if v_a is not None else 0,
+                            nv, tid, sh, ff,
+                            fog_r, fog_g, fog_b, sr, sg, sb, alp,
+                            a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
+                        )
+                NATIVE_LIB.pf3d_render_voxel_translucent_range(
+                    fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                    a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr,
+                    tr_cursor, -1.0,
+                )
+            elif straddle_tr:
                 straddle_tr.sort(key=lambda e: e[0], reverse=True)
                 for _, px_a, py_a, iz_a, u_a, v_a, nv, tid, sh, ff, sr, sg, sb, alp in straddle_tr:
                     NATIVE_LIB.pf3d_rasterize_polygon(

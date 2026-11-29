@@ -67,6 +67,7 @@ class Chunk3D:
         "_min_y",
         "_h_span",
         "_grid_dirty",
+        "_bounds_dirty",
         "center_3d",
         "cx_f",
         "cy_f",
@@ -101,6 +102,7 @@ class Chunk3D:
         self._min_y: int = 0
         self._h_span: int = 0
         self._grid_dirty: bool = True
+        self._bounds_dirty: bool = True
 
         s = float(self.chunk_size)
         self.cx_f: float = (cx + 0.5) * s
@@ -146,6 +148,12 @@ class ChunkedVoxelWorld:
         # Last-chunk fast cache for sequential chunk generation writes
         self._last_chunk_key: tuple[int, int] | None = None
         self._last_chunk: Chunk3D | None = None
+
+        # Cross-chunk generator spillover tracking so unloaded/reloaded chunks retain neighbor writes
+        # without resurrecting player deletions/edits in self._overrides.
+        self._generating_chunk: tuple[int, int] | None = None
+        self._spillover_by_dst: dict[tuple[int, int], dict[tuple[int, int], dict[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial]]] = {}
+        self._spillover_by_src: dict[tuple[int, int], set[tuple[int, int]]] = {}
 
         # Global material registry (avoids per-block VoxelMaterial dataclass hashing!)
         self._mat_by_obj_id: dict[int, int] = {}
@@ -289,6 +297,7 @@ class ChunkedVoxelWorld:
         if ch is not None:
             ch.dirty = True
             ch._grid_dirty = True
+            ch._bounds_dirty = True
         lx = ix - cx * cs
         lz = iz - cz * cs
         if lx == 0:
@@ -321,15 +330,42 @@ class ChunkedVoxelWorld:
         self._last_chunk = ch
         return ch
 
+    def _clear_spillover_from(self, src_key: tuple[int, int]) -> None:
+        dsts = self._spillover_by_src.pop(src_key, None)
+        if not dsts:
+            return
+        for dst_key in dsts:
+            by_src = self._spillover_by_dst.get(dst_key)
+            if by_src is not None:
+                by_src.pop(src_key, None)
+                if not by_src:
+                    del self._spillover_by_dst[dst_key]
+
     def set_block_raw(self, x: int, y: int, z: int, material: tuple[int, int, int] | VoxelMaterial) -> None:
         ix, iy, iz = int(x), int(y), int(z)
         cs = self.chunk_size
         cx, cz = ix // cs, iz // cs
-        ch = self._ensure_chunk(cx, cz)
         mat = material if isinstance(material, VoxelMaterial) else (int(material[0]), int(material[1]), int(material[2]))
+
+        src_key = self._generating_chunk
+        if src_key is not None and (cx, cz) != src_key:
+            dst_key = (cx, cz)
+            by_src = self._spillover_by_dst.setdefault(dst_key, {})
+            src_map = by_src.setdefault(src_key, {})
+            src_map[(ix, iy, iz)] = mat
+            self._spillover_by_src.setdefault(src_key, set()).add(dst_key)
+            if self._overrides and (ix, iy, iz) in self._overrides:
+                return
+            ch = self._ensure_chunk(cx, cz)
+            ch.blocks[(ix, iy, iz)] = mat
+            self._mark_dirty_with_neighbors(ix, iz)
+            return
+
+        ch = self._ensure_chunk(cx, cz)
         ch.blocks[(ix, iy, iz)] = mat
         ch.dirty = True
         ch._grid_dirty = True
+        ch._bounds_dirty = True
         self._aggregate_dirty = True
 
     def set_block(self, x: int, y: int, z: int, color: tuple[int, int, int] | VoxelMaterial = (56, 189, 248)) -> None:
@@ -386,6 +422,8 @@ class ChunkedVoxelWorld:
     def clear(self) -> None:
         self.chunks.clear()
         self._overrides.clear()
+        self._spillover_by_dst.clear()
+        self._spillover_by_src.clear()
         self._last_chunk_key = None
         self._last_chunk = None
         self._aggregate_dirty = True
@@ -435,8 +473,19 @@ class ChunkedVoxelWorld:
             return existing
         ch = self._ensure_chunk(cx, cz)
         ch.generated = True
+        self._clear_spillover_from(key)
         if self.generator_fn is not None:
-            self.generator_fn(cx, cz, self.chunk_size, self)
+            prev_gen = self._generating_chunk
+            self._generating_chunk = key
+            try:
+                self.generator_fn(cx, cz, self.chunk_size, self)
+            finally:
+                self._generating_chunk = prev_gen
+
+        incoming = self._spillover_by_dst.get(key)
+        if incoming:
+            for src_blocks in incoming.values():
+                ch.blocks.update(src_blocks)
 
         if self._overrides:
             x0 = cx * self.chunk_size
@@ -458,6 +507,7 @@ class ChunkedVoxelWorld:
                 nb.dirty = True
         ch.dirty = True
         ch._grid_dirty = True
+        ch._bounds_dirty = True
         self._aggregate_dirty = True
         return ch
 
@@ -483,6 +533,7 @@ class ChunkedVoxelWorld:
                 if key == self._last_chunk_key:
                     self._last_chunk_key = None
                     self._last_chunk = None
+                self._clear_spillover_from(key)
                 del self.chunks[key]
             self._aggregate_dirty = True
 
@@ -535,6 +586,40 @@ class ChunkedVoxelWorld:
             return np.empty((0, 5), dtype=np.int32)
         return np.asarray(rects, dtype=np.int32)
 
+    def _update_chunk_bounds(self, ch: Chunk3D) -> None:
+        """Compute exact 3D bounding sphere from `ch.blocks` before frustum culling."""
+        local_blocks = ch.blocks
+        cs = self.chunk_size
+        x0 = ch.cx * cs
+        z0 = ch.cz * cs
+        half_s = cs * 0.5
+        ch.cx_f = x0 + half_s
+        ch.cz_f = z0 + half_s
+        if not local_blocks:
+            ch.cy_f = 0.0
+            ch.center_3d[0] = ch.cx_f
+            ch.center_3d[1] = 0.0
+            ch.center_3d[2] = ch.cz_f
+            ch.radius_3d = half_s * 1.45
+            ch._bounds_dirty = False
+            return
+
+        min_y = 10**9
+        max_y = -10**9
+        for _, by, _ in local_blocks.keys():
+            if by < min_y:
+                min_y = by
+            if by > max_y:
+                max_y = by
+        h_span = max_y - min_y + 1
+        half_h = h_span * 0.5
+        ch.cy_f = min_y + half_h
+        ch.center_3d[0] = ch.cx_f
+        ch.center_3d[1] = ch.cy_f
+        ch.center_3d[2] = ch.cz_f
+        ch.radius_3d = math.sqrt(half_s * half_s * 2.0 + half_h * half_h) + 0.5
+        ch._bounds_dirty = False
+
     def _ensure_core_grid(self, ch: Chunk3D) -> np.ndarray | None:
         """Build & cache the dense `(cs, h_span, cs)` int16 global-material-ID grid for `ch`."""
         if not ch._grid_dirty and ch._core_grid is not None:
@@ -546,6 +631,7 @@ class ChunkedVoxelWorld:
             ch._min_y = 0
             ch._h_span = 0
             ch._grid_dirty = False
+            ch._bounds_dirty = False
             return None
 
         cs = self.chunk_size
@@ -584,6 +670,7 @@ class ChunkedVoxelWorld:
         ch.center_3d[1] = ch.cy_f
         ch.center_3d[2] = ch.cz_f
         ch.radius_3d = math.sqrt(half_s * half_s * 2.0 + half_h * half_h) + 0.5
+        ch._bounds_dirty = False
         return core
 
     def _rebuild_chunk_mesh(self, ch: Chunk3D, build_textures: bool = False) -> None:
@@ -1021,6 +1108,8 @@ class ChunkedVoxelWorld:
         for ch in self.chunks.values():
             if not ch.blocks:
                 continue
+            if ch._bounds_dirty:
+                self._update_chunk_bounds(ch)
             dx = ch.cx_f - cam_x
             dy = ch.cy_f - cam_y
             dz = ch.cz_f - cam_z

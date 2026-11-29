@@ -1079,6 +1079,7 @@ static PF3DPrepPoly *g_op_polys = NULL;
 static int g_op_cap = 0;
 static PF3DPrepPoly *g_tr_polys = NULL;
 static int g_tr_cap = 0;
+static int g_tr_count = 0;
 
 static int ensure_poly_cap(PF3DPrepPoly **buf, int *cap, int needed) {
     if (*cap >= needed) return 1;
@@ -1105,7 +1106,7 @@ static int cmp_poly_far_to_near(const void *a, const void *b) {
  * and dispatches multi-threaded horizontal band scanline rasterization with early-Z skip!
  * Returns the number of drawn on-screen polygons.
  */
-PF3D_EXPORT int pf3d_render_voxel_chunks(
+static int pf3d_render_voxel_chunks_impl(
     uint8_t *fb_bgra,
     int pitch_bytes,
     float *z_buf,
@@ -1143,7 +1144,8 @@ PF3D_EXPORT int pf3d_render_voxel_chunks(
     const uint8_t *tex_cutout,
     int clear_z,
     int n_dyn_lights,
-    const float *dyn_lights     /* [n_dyn_lights * 6]: x, y, z, intensity, radius2, attenuation */
+    const float *dyn_lights,    /* [n_dyn_lights * 6]: x, y, z, intensity, radius2, attenuation */
+    int render_translucent
 ) {
     const float m00 = view_mat[0], m01 = view_mat[1], m02 = view_mat[2];
     const float m10 = view_mat[3], m11 = view_mat[4], m12 = view_mat[5];
@@ -1487,12 +1489,176 @@ PF3D_EXPORT int pf3d_render_voxel_chunks(
     job.tex_heights = tex_heights;
     job.op_polys = g_op_polys;
     job.n_op = n_op;
-    job.tr_polys = g_tr_polys;
-    job.n_tr = n_tr;
+    if (render_translucent) {
+        job.tr_polys = g_tr_polys;
+        job.n_tr = n_tr;
+        g_tr_count = 0;
+    } else {
+        job.tr_polys = NULL;
+        job.n_tr = 0;
+        g_tr_count = n_tr;
+    }
     job.clear_z = clear_z;
 
     pf3d_dispatch_band_job(&job);
     return n_op + n_tr;
+}
+
+PF3D_EXPORT int pf3d_render_voxel_chunks(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    int n_chunks,
+    const uintptr_t *c_quads,
+    const uintptr_t *c_normals,
+    const uintptr_t *c_colors,
+    const uintptr_t *c_uv_scales,
+    const uintptr_t *c_tex_ids,
+    const uintptr_t *c_alphas,
+    const uintptr_t *c_emissive,
+    const uintptr_t *c_ao,
+    const uintptr_t *c_is_tr,
+    const int32_t *c_counts,
+    float cam_x, float cam_y, float cam_z,
+    const float *view_mat,
+    float near_z, float far_z,
+    float half_w, float half_h, float proj_scale,
+    float lod_dist,
+    int light_type,
+    float lx, float ly, float lz,
+    float l_ambient, float l_diffuse, float l_atten,
+    int fog_enabled, float fog_near, float fog_inv_span,
+    float fog_r, float fog_g, float fog_b,
+    const uint8_t *atlas_rgb,
+    const uint8_t *atlas_alpha,
+    const int32_t *tex_offsets,
+    const int32_t *tex_widths,
+    const int32_t *tex_heights,
+    const uint8_t *tex_cutout,
+    int clear_z,
+    int n_dyn_lights,
+    const float *dyn_lights
+) {
+    return pf3d_render_voxel_chunks_impl(
+        fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
+        n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
+        c_alphas, c_emissive, c_ao, c_is_tr, c_counts,
+        cam_x, cam_y, cam_z, view_mat, near_z, far_z, half_w, half_h, proj_scale,
+        lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten,
+        fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
+        atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
+        clear_z, n_dyn_lights, dyn_lights, 1
+    );
+}
+
+PF3D_EXPORT int pf3d_render_voxel_chunks_opaque(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    int n_chunks,
+    const uintptr_t *c_quads,
+    const uintptr_t *c_normals,
+    const uintptr_t *c_colors,
+    const uintptr_t *c_uv_scales,
+    const uintptr_t *c_tex_ids,
+    const uintptr_t *c_alphas,
+    const uintptr_t *c_emissive,
+    const uintptr_t *c_ao,
+    const uintptr_t *c_is_tr,
+    const int32_t *c_counts,
+    float cam_x, float cam_y, float cam_z,
+    const float *view_mat,
+    float near_z, float far_z,
+    float half_w, float half_h, float proj_scale,
+    float lod_dist,
+    int light_type,
+    float lx, float ly, float lz,
+    float l_ambient, float l_diffuse, float l_atten,
+    int fog_enabled, float fog_near, float fog_inv_span,
+    float fog_r, float fog_g, float fog_b,
+    const uint8_t *atlas_rgb,
+    const uint8_t *atlas_alpha,
+    const int32_t *tex_offsets,
+    const int32_t *tex_widths,
+    const int32_t *tex_heights,
+    const uint8_t *tex_cutout,
+    int clear_z,
+    int n_dyn_lights,
+    const float *dyn_lights
+) {
+    return pf3d_render_voxel_chunks_impl(
+        fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
+        n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
+        c_alphas, c_emissive, c_ao, c_is_tr, c_counts,
+        cam_x, cam_y, cam_z, view_mat, near_z, far_z, half_w, half_h, proj_scale,
+        lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten,
+        fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
+        atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
+        clear_z, n_dyn_lights, dyn_lights, 0
+    );
+}
+
+PF3D_EXPORT int pf3d_render_voxel_translucent_range(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    const uint8_t *atlas_rgb,
+    const uint8_t *atlas_alpha,
+    const int32_t *tex_offsets,
+    const int32_t *tex_widths,
+    const int32_t *tex_heights,
+    int start_idx,
+    float min_depth
+) {
+    if (start_idx < 0) start_idx = 0;
+    if (start_idx >= g_tr_count) return g_tr_count;
+
+    int end_idx = start_idx;
+    if (min_depth < 0.0f) {
+        end_idx = g_tr_count;
+    } else {
+        while (end_idx < g_tr_count && g_tr_polys[end_idx].depth >= min_depth) {
+            end_idx++;
+        }
+    }
+
+    if (end_idx > start_idx) {
+        PF3DBandJob job;
+        job.fb_bgra = fb_bgra;
+        job.pitch_bytes = pitch_bytes;
+        job.z_buf = z_buf;
+        job.width = width;
+        job.height = height;
+        job.r_off = r_off; job.g_off = g_off; job.b_off = b_off;
+        job.r_sh = r_off * 8; job.g_sh = g_off * 8; job.b_sh = b_off * 8;
+        job.atlas_rgb = atlas_rgb;
+        job.atlas_alpha = atlas_alpha;
+        job.tex_offsets = tex_offsets;
+        job.tex_widths = tex_widths;
+        job.tex_heights = tex_heights;
+        job.op_polys = NULL;
+        job.n_op = 0;
+        job.tr_polys = g_tr_polys + start_idx;
+        job.n_tr = end_idx - start_idx;
+        job.clear_z = 0;
+        pf3d_dispatch_band_job(&job);
+    }
+    return end_idx;
 }
 
 /* ============================================================================
@@ -1858,7 +2024,7 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
     const int32_t *tex_heights,
     const uint8_t *tex_cutout
 ) {
-    if (n_verts < 3 || n_verts > 8) return;
+    if (n_verts < 3) return;
     const int r_sh = r_off * 8;
     const int g_sh = g_off * 8;
     const int b_sh = b_off * 8;
@@ -1943,7 +2109,17 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
         cv = c0 * v0z + c1 * v1z + c2 * v2z;
     }
 
-    float ex[8], ey[8], ec[8], inv_ex[8];
+    float ex_s[32], ey_s[32], ec_s[32], inv_ex_s[32];
+    float *ex = ex_s, *ey = ey_s, *ec = ec_s, *inv_ex = inv_ex_s;
+    float *edge_heap = NULL;
+    if (n_verts > 32) {
+        edge_heap = (float *)malloc((size_t)n_verts * 4 * sizeof(float));
+        if (!edge_heap) return;
+        ex = edge_heap;
+        ey = edge_heap + n_verts;
+        ec = edge_heap + n_verts * 2;
+        inv_ex = edge_heap + n_verts * 3;
+    }
     for (int e = 0; e < n_verts; ++e) {
         int en = (e + 1) % n_verts;
         ex[e] = (py_arr[e] - py_arr[en]) * orient;
@@ -2054,5 +2230,8 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
                 rv += av;
             }
         }
+    }
+    if (edge_heap != NULL) {
+        free(edge_heap);
     }
 }

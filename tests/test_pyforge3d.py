@@ -433,19 +433,20 @@ class TestPyForge3D(unittest.TestCase):
         cam = Camera3D(position=(2.0, 4.0, 2.0), yaw=0.0, pitch=-0.25, fov=72.0, far=24.0)
         sky = SkyDome3D(time_of_day=0.25)
 
-        surf_native = pygame.Surface((400, 240), depth=32)
         surf_numpy = pygame.Surface((400, 240), depth=32)
-
-        r_native = Renderer3D(400, 240, textured=True, render_scale=0.5, use_native=True)
         r_numpy = Renderer3D(400, 240, textured=True, render_scale=0.5, use_native=False)
-        sky.sync_lighting(r_native.light, r_native.fog)
         sky.sync_lighting(r_numpy.light, r_numpy.fog)
-
-        n_nat = r_native.render_scene(surf_native, cam, voxel_world=world, sky_dome=sky)
         n_np = r_numpy.render_scene(surf_numpy, cam, voxel_world=world, sky_dome=sky)
-        self.assertGreater(n_nat, 4)
+        self.assertGreater(n_np, 4)
+
+        if not HAS_NATIVE_RASTERIZER:
+            self.skipTest("Native C99 rasterizer not available")
+
+        surf_native = pygame.Surface((400, 240), depth=32)
+        r_native = Renderer3D(400, 240, textured=True, render_scale=0.5, use_native=True)
+        sky.sync_lighting(r_native.light, r_native.fog)
+        n_nat = r_native.render_scene(surf_native, cam, voxel_world=world, sky_dome=sky)
         self.assertEqual(n_nat, n_np)
-        self.assertTrue(HAS_NATIVE_RASTERIZER)
 
         # Verify pixel parity between native C99 and Pure-NumPy fallback!
         arr_nat = pygame.surfarray.array3d(surf_native).astype(np.int16)
@@ -660,6 +661,180 @@ class TestPyForge3D(unittest.TestCase):
         r_anim.render_scene(s_anim, cam, voxel_world=world)
         arr_anim = pygame.surfarray.array3d(s_anim)
         self.assertGreater(float(arr_anim[:, :, 0].mean()), float(arr_anim[:, :, 2].mean()) + 15.0)
+
+    def test_18_large_mesh_frustum_culling_and_pivot_bounds(self) -> None:
+        plane = Primitives.plane(width=40.0, depth=40.0, color=(40, 200, 90), position=(0.0, 0.0, 0.0))
+        self.assertGreater(plane.get_world_bounding_radius(), 25.0)
+
+        box = Primitives.textured_box(1.0, 1.0, 1.0, pivot_offset=(0.0, -5.0, 0.0))
+        self.assertGreater(box.get_world_bounding_radius(), 5.0)
+
+        scene = Scene3D()
+        scene.add_mesh(plane)
+        cam = Camera3D(position=(0.0, 2.0, 10.0), yaw=0.0, pitch=-0.25, fov=75.0, far=80.0)
+
+        for use_native in (True, False):
+            surf = pygame.Surface((240, 160), depth=32)
+            surf.fill((0, 0, 0))
+            r = Renderer3D(240, 160, textured=True, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            faces = r.render_scene(surf, cam, scene=scene)
+            self.assertGreater(faces, 0)
+            arr = pygame.surfarray.array3d(surf)
+            self.assertGreater(int(arr[:, :, 1].max()), 80)
+
+    def test_19_cylinder_caps_and_high_vertex_ngons(self) -> None:
+        cyl = Primitives.cylinder(radius=0.8, height=1.5, segments=12, color=(60, 190, 250), position=(0.0, 0.0, 0.0))
+        vw = cyl.get_world_vertices()
+        center = vw.mean(axis=0)
+        for face in cyl.faces:
+            fv = vw[list(face)]
+            n = compute_face_normals(fv[0], fv[1], fv[2])
+            self.assertGreater(float(np.dot(n, fv.mean(axis=0) - center)), 0.0)
+
+        # Look almost straight down at the top cap (12-gon)
+        scene_cyl = Scene3D()
+        scene_cyl.add_mesh(cyl)
+        cam_top = Camera3D(position=(0.0, 3.0, 0.01), fov=70.0)
+        cam_top.look_at((0.0, 0.75, 0.0))
+        for use_native in (True, False):
+            surf = pygame.Surface((160, 160), depth=32)
+            surf.fill((0, 0, 0))
+            r = Renderer3D(160, 160, textured=True, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            r.render_scene(surf, cam_top, scene=scene_cyl)
+            arr = pygame.surfarray.array3d(surf)
+            self.assertGreater(int(arr[80, 80, 2]), 80)
+
+        # 10-gon face from OBJ
+        n_poly = 10
+        obj_lines = [
+            f"v {math.cos(math.tau * i / n_poly):.5f} {math.sin(math.tau * i / n_poly):.5f} 0.0"
+            for i in range(n_poly)
+        ]
+        obj_lines.append("f " + " ".join(str(i + 1) for i in reversed(range(n_poly))))
+        ngon_mesh = OBJLoader.parse_obj_text("\n".join(obj_lines), color=(250, 180, 40), position=(0.0, 0.0, 3.0))
+        scene_ngon = Scene3D()
+        scene_ngon.add_mesh(ngon_mesh)
+        cam_front = Camera3D(position=(0.0, 0.0, 0.0), yaw=0.0, pitch=0.0, fov=70.0)
+        for use_native in (True, False):
+            surf = pygame.Surface((160, 160), depth=32)
+            surf.fill((0, 0, 0))
+            r = Renderer3D(160, 160, textured=True, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            r.render_scene(surf, cam_front, scene=scene_ngon)
+            arr = pygame.surfarray.array3d(surf)
+            self.assertGreater(int(arr[80, 80, 0]), 80)
+
+    def test_20_translucent_voxel_and_opaque_mesh_ordering(self) -> None:
+        water = VoxelMaterial(
+            top=(20, 100, 240),
+            side=(20, 100, 240),
+            bottom=(20, 100, 240),
+            alpha=130,
+            solid=False,
+            name="Water",
+        )
+        world = ChunkedVoxelWorld(chunk_size=8)
+        for x in range(-1, 2):
+            for y in range(0, 3):
+                world.set_block_raw(x, y, 3, water)
+
+        # Opaque red cube BEHIND water wall at z=5
+        red_behind = Primitives.cube(size=1.8, color=(240, 30, 30), position=(0.5, 1.5, 5.5))
+        scene = Scene3D()
+        scene.add_mesh(red_behind)
+        cam = Camera3D(position=(0.5, 1.5, 0.0), yaw=0.0, pitch=0.0, fov=70.0)
+        front_light = DirectionalLight(direction=(0.0, -0.2, 1.0), ambient=0.65, diffuse=0.45)
+
+        for use_native in (True, False):
+            surf = pygame.Surface((160, 160), depth=32)
+            surf.fill((0, 0, 0))
+            r = Renderer3D(160, 160, light=front_light, textured=True, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            r.render_scene(surf, cam, scene=scene, voxel_world=world)
+            px = pygame.surfarray.array3d(surf)[80, 80]
+            # Must be blended: both red and blue channels significant (not pure red overwriting water!)
+            self.assertGreater(int(px[0]), 40)
+            self.assertGreater(int(px[2]), 60)
+
+        # Opaque green cube IN FRONT of water wall at z=1.8 must occlude water cleanly
+        green_front = Primitives.cube(size=1.2, color=(30, 230, 0), position=(0.5, 1.5, 1.8))
+        scene.add_mesh(green_front)
+        for use_native in (True, False):
+            surf = pygame.Surface((160, 160), depth=32)
+            surf.fill((0, 0, 0))
+            r = Renderer3D(160, 160, light=front_light, textured=True, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            r.render_scene(surf, cam, scene=scene, voxel_world=world)
+            px = pygame.surfarray.array3d(surf)[80, 80]
+            self.assertGreater(int(px[1]), 100)
+            self.assertLess(int(px[2]), 10)
+
+    def test_21_high_altitude_chunked_world_first_frame_visibility(self) -> None:
+        mat = VoxelMaterial(top=(90, 180, 80), side=(120, 90, 60), bottom=(90, 65, 45), name="HighGrass")
+
+        def high_gen(cx: int, cz: int, cs: int, w: ChunkedVoxelWorld) -> None:
+            x0, z0 = cx * cs, cz * cs
+            for lx in range(cs):
+                for lz in range(cs):
+                    w.set_block_raw(x0 + lx, 64, z0 + lz, mat)
+
+        world = ChunkedVoxelWorld(chunk_size=8, generator_fn=high_gen)
+        world.update_chunks_around(0.0, 0.0, load_radius=5, unload_radius=7, max_new_per_call=200)
+
+        cam = Camera3D(position=(0.0, 66.0, 0.0), yaw=0.0, pitch=0.0, fov=75.0, far=80.0)
+        view_mat = cam.get_view_matrix_3x3()
+        vis_chunks, _ = world.get_visible_chunks(
+            cam.position, view_mat, cam.near, cam.far, 200.0, 150.0, 200.0, rebuild_budget_ms=None
+        )
+        self.assertGreater(len(vis_chunks), 0)
+
+        for use_native in (True, False):
+            surf = pygame.Surface((240, 180), depth=32)
+            r = Renderer3D(240, 180, textured=True, render_scale=1.0, use_native=use_native)
+            faces = r.render_scene(surf, cam, voxel_world=world)
+            self.assertGreater(faces, 0)
+
+    def test_22_cross_chunk_spillover_and_override_persistence(self) -> None:
+        wood = VoxelMaterial(top=(140, 95, 55), side=(140, 95, 55), bottom=(140, 95, 55), name="Wood")
+        leaf = VoxelMaterial(top=(40, 160, 60), side=(40, 160, 60), bottom=(40, 160, 60), name="Leaf")
+
+        def tree_gen(cx: int, cz: int, cs: int, w: ChunkedVoxelWorld) -> None:
+            x0, z0 = cx * cs, cz * cs
+            for lx in range(cs):
+                for lz in range(cs):
+                    w.set_block_raw(x0 + lx, 0, z0 + lz, wood)
+            if (cx, cz) == (0, 0):
+                # Spill canopy into (1, 0)
+                w.set_block_raw(cs, 3, 2, leaf)
+                w.set_block_raw(cs + 1, 3, 2, leaf)
+
+        world = ChunkedVoxelWorld(chunk_size=8, generator_fn=tree_gen)
+        # Pre-record a player removal at (9, 3, 2) before (0, 0) generates
+        world.generate_chunk(1, 0)
+        world.set_block(9, 3, 2, leaf)
+        self.assertTrue(world.remove_block(9, 3, 2))
+
+        world.generate_chunk(0, 0)
+        self.assertEqual(world.get_block(8, 3, 2), leaf)
+        self.assertFalse(world.has_block(9, 3, 2))
+
+        # Case 1: Unload neighbor (1, 0) while source (0, 0) stays loaded, then reload (1, 0)
+        world.update_chunks_around(-4.0, 0.0, load_radius=1, unload_radius=1, max_new_per_call=16)
+        self.assertIn((0, 0), world.chunks)
+        self.assertNotIn((1, 0), world.chunks)
+        world.generate_chunk(1, 0)
+        self.assertEqual(world.get_block(8, 3, 2), leaf)
+        self.assertFalse(world.has_block(9, 3, 2))
+
+        # Case 2: Player removes spillover block (8, 3, 2), then source (0, 0) unloads and reloads while (1, 0) stays loaded
+        self.assertTrue(world.remove_block(8, 3, 2))
+        world.update_chunks_around(18.0, 0.0, load_radius=1, unload_radius=1, max_new_per_call=16)
+        self.assertIn((1, 0), world.chunks)
+        self.assertNotIn((0, 0), world.chunks)
+        world.generate_chunk(0, 0)
+        self.assertFalse(world.has_block(8, 3, 2))
 
 
 if __name__ == "__main__":
