@@ -287,11 +287,11 @@ class ChunkedVoxelWorld:
 
     def _chunk_coords(self, x: int, z: int) -> tuple[int, int]:
         cs = self.chunk_size
-        return (int(x) // cs, int(z) // cs)
+        return (math.floor(x) // cs, math.floor(z) // cs)
 
     def _mark_dirty_with_neighbors(self, x: int, z: int) -> None:
         cs = self.chunk_size
-        ix, iz = int(x), int(z)
+        ix, iz = math.floor(x), math.floor(z)
         cx, cz = ix // cs, iz // cs
         ch = self.chunks.get((cx, cz))
         if ch is not None:
@@ -342,7 +342,7 @@ class ChunkedVoxelWorld:
                     del self._spillover_by_dst[dst_key]
 
     def set_block_raw(self, x: int, y: int, z: int, material: tuple[int, int, int] | VoxelMaterial) -> None:
-        ix, iy, iz = int(x), int(y), int(z)
+        ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
         cs = self.chunk_size
         cx, cz = ix // cs, iz // cs
         mat = material if isinstance(material, VoxelMaterial) else (int(material[0]), int(material[1]), int(material[2]))
@@ -369,7 +369,7 @@ class ChunkedVoxelWorld:
         self._aggregate_dirty = True
 
     def set_block(self, x: int, y: int, z: int, color: tuple[int, int, int] | VoxelMaterial = (56, 189, 248)) -> None:
-        ix, iy, iz = int(x), int(y), int(z)
+        ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
         mat = color if isinstance(color, VoxelMaterial) else (int(color[0]), int(color[1]), int(color[2]))
         cs = self.chunk_size
         cx, cz = ix // cs, iz // cs
@@ -380,7 +380,7 @@ class ChunkedVoxelWorld:
         self._mark_dirty_with_neighbors(ix, iz)
 
     def remove_block(self, x: int, y: int, z: int) -> bool:
-        ix, iy, iz = int(x), int(y), int(z)
+        ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
         cs = self.chunk_size
         ch = self.chunks.get((ix // cs, iz // cs))
         if ch is not None and (ix, iy, iz) in ch.blocks:
@@ -392,7 +392,7 @@ class ChunkedVoxelWorld:
         return False
 
     def get_block(self, x: int, y: int, z: int) -> tuple[int, int, int] | VoxelMaterial | None:
-        ix, iy, iz = int(x), int(y), int(z)
+        ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
         cs = self.chunk_size
         ch = self.chunks.get((ix // cs, iz // cs))
         return ch.blocks.get((ix, iy, iz)) if ch is not None else None
@@ -407,7 +407,7 @@ class ChunkedVoxelWorld:
         return bool(mat.solid) if isinstance(mat, VoxelMaterial) else True
 
     def get_highest_solid_y(self, x: int, z: int) -> int | None:
-        ix, iz = int(x), int(z)
+        ix, iz = math.floor(x), math.floor(z)
         cs = self.chunk_size
         ch = self.chunks.get((ix // cs, iz // cs))
         if ch is None:

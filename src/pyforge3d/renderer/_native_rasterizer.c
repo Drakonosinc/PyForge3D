@@ -582,7 +582,7 @@ typedef struct {
     float au, bu, cu;
     float av, bv, cv;
     float max_u, max_v;
-    float sh_inv_ff, fr_add, fg_add, fb_add;
+    float shr_inv_ff, shg_inv_ff, shb_inv_ff, fr_add, fg_add, fb_add;
     float ex[5], ey[5], ec[5], inv_ex[5];
 } PF3DPrepPoly;
 
@@ -643,7 +643,9 @@ static void rasterize_poly_list_band(
         const float az = q->az, bz = q->bz, cz = q->cz;
         const float au = q->au, bu = q->bu, cu = q->cu;
         const float av = q->av, bv = q->bv, cv = q->cv;
-        const float sh_inv_ff = q->sh_inv_ff;
+        const float shr_inv_ff = q->shr_inv_ff;
+        const float shg_inv_ff = q->shg_inv_ff;
+        const float shb_inv_ff = q->shb_inv_ff;
         const float fr_add = q->fr_add, fg_add = q->fg_add, fb_add = q->fb_add;
 
         int tw = 1, th = 1, tw_pow2 = 1, th_pow2 = 1, use_lut = 0;
@@ -666,9 +668,9 @@ static void rasterize_poly_list_band(
                 for (int k = 0; k < n_texels; ++k) {
                     const uint8_t *tc = t_rgb + k * 3;
                     shaded_lut[k] = pack_pixel(
-                        clamp_u8((float)tc[0] * sh_inv_ff + fr_add),
-                        clamp_u8((float)tc[1] * sh_inv_ff + fg_add),
-                        clamp_u8((float)tc[2] * sh_inv_ff + fb_add),
+                        clamp_u8((float)tc[0] * shr_inv_ff + fr_add),
+                        clamp_u8((float)tc[1] * shg_inv_ff + fg_add),
+                        clamp_u8((float)tc[2] * shb_inv_ff + fb_add),
                         r_sh, g_sh, b_sh
                     );
                 }
@@ -820,9 +822,9 @@ static void rasterize_poly_list_band(
                             const int ty = wrap_tex(v_cur, max_v, th, th_pow2);
                             const uint8_t *tc = t_rgb + (ty * tw + tx) * 3;
                             fb_u32[px] = pack_pixel(
-                                clamp_u8((float)tc[0] * sh_inv_ff + fr_add),
-                                clamp_u8((float)tc[1] * sh_inv_ff + fg_add),
-                                clamp_u8((float)tc[2] * sh_inv_ff + fb_add),
+                                clamp_u8((float)tc[0] * shr_inv_ff + fr_add),
+                                clamp_u8((float)tc[1] * shg_inv_ff + fg_add),
+                                clamp_u8((float)tc[2] * shb_inv_ff + fb_add),
                                 r_sh, g_sh, b_sh
                             );
                             z_row[px] = rz;
@@ -855,9 +857,9 @@ static void rasterize_poly_list_band(
                             pa = (float)ta * alp_scale;
                         }
                         const uint8_t *tc = t_rgb + tidx * 3;
-                        const float cr = (float)tc[0] * sh_inv_ff + fr_add;
-                        const float cg = (float)tc[1] * sh_inv_ff + fg_add;
-                        const float cb = (float)tc[2] * sh_inv_ff + fb_add;
+                        const float cr = (float)tc[0] * shr_inv_ff + fr_add;
+                        const float cg = (float)tc[1] * shg_inv_ff + fg_add;
+                        const float cb = (float)tc[2] * shb_inv_ff + fb_add;
                         if (pa >= 0.96f) {
                             fb_u32[px] = pack_pixel(clamp_u8(cr), clamp_u8(cg), clamp_u8(cb), r_sh, g_sh, b_sh);
                             z_row[px] = rz;
@@ -1134,6 +1136,7 @@ static int pf3d_render_voxel_chunks_impl(
     int light_type,             /* 0=Directional, 1=Point */
     float lx, float ly, float lz,
     float l_ambient, float l_diffuse, float l_atten,
+    float l_cr, float l_cg, float l_cb,
     int fog_enabled, float fog_near, float fog_inv_span,
     float fog_r, float fog_g, float fog_b,
     const uint8_t *atlas_rgb,
@@ -1144,7 +1147,7 @@ static int pf3d_render_voxel_chunks_impl(
     const uint8_t *tex_cutout,
     int clear_z,
     int n_dyn_lights,
-    const float *dyn_lights,    /* [n_dyn_lights * 6]: x, y, z, intensity, radius2, attenuation */
+    const float *dyn_lights,    /* [n_dyn_lights * 9]: x, y, z, intensity, radius2, attenuation, r, g, b */
     int render_translucent
 ) {
     const float m00 = view_mat[0], m01 = view_mat[1], m02 = view_mat[2];
@@ -1318,12 +1321,14 @@ static int pf3d_render_voxel_chunks_impl(
             const float ccz = (vz[0] + vz[1] + vz[2] + vz[3]) * 0.25f;
             const float depth = sqrtf(ccx * ccx + ccy * ccy + ccz * ccz);
 
-            float intensity;
+            float ir, ig, ib;
             if (light_type == 0) {
                 float dot = nx * lx + ny * ly + nz * lz;
                 if (dot < 0.0f) dot = 0.0f;
-                intensity = l_ambient + l_diffuse * dot;
-                if (intensity > 1.15f) intensity = 1.15f;
+                const float diff = l_diffuse * dot;
+                ir = l_ambient + diff * l_cr; if (ir > 1.15f) ir = 1.15f;
+                ig = l_ambient + diff * l_cg; if (ig > 1.15f) ig = 1.15f;
+                ib = l_ambient + diff * l_cb; if (ib > 1.15f) ib = 1.15f;
             } else {
                 const float dlx = lx - cx, dly = ly - cy, dlz = lz - cz_w;
                 const float dist2 = dlx * dlx + dly * dly + dlz * dlz;
@@ -1331,8 +1336,10 @@ static int pf3d_render_voxel_chunks_impl(
                 float dot = (nx * dlx + ny * dly + nz * dlz) * inv_d;
                 if (dot < 0.0f) dot = 0.0f;
                 const float att = 1.0f / (1.0f + l_atten * dist2);
-                intensity = l_ambient + l_diffuse * dot * att;
-                if (intensity > 1.2f) intensity = 1.2f;
+                const float diff = l_diffuse * dot * att;
+                ir = l_ambient + diff * l_cr; if (ir > 1.2f) ir = 1.2f;
+                ig = l_ambient + diff * l_cg; if (ig > 1.2f) ig = 1.2f;
+                ib = l_ambient + diff * l_cb; if (ib > 1.2f) ib = 1.2f;
             }
 
             if (n_dyn_lights > 0 && dyn_lights != NULL) {
@@ -1345,9 +1352,9 @@ static int pf3d_render_voxel_chunks_impl(
                     if (qky < q_min_y) q_min_y = qky; else if (qky > q_max_y) q_max_y = qky;
                     if (qkz < q_min_z) q_min_z = qkz; else if (qkz > q_max_z) q_max_z = qkz;
                 }
-                float local_boost = 0.0f;
+                float boost_r = 0.0f, boost_g = 0.0f, boost_b = 0.0f;
                 for (int li = 0; li < n_dyn_lights; ++li) {
-                    const float *pl = dyn_lights + li * 6;
+                    const float *pl = dyn_lights + li * 9;
                     const float sx = 0.5f * (cx + clamp_f(pl[0], q_min_x, q_max_x));
                     const float sy = 0.5f * (cy + clamp_f(pl[1], q_min_y, q_max_y));
                     const float sz = 0.5f * (cz_w + clamp_f(pl[2], q_min_z, q_max_z));
@@ -1362,24 +1369,35 @@ static int pf3d_render_voxel_chunks_impl(
                     const float inv_d = 1.0f / (sqrtf(dist2) + 1e-4f);
                     float nd = (nx * dlx + ny * dly + nz * dlz) * inv_d;
                     if (nd < 0.0f) nd = 0.0f;
-                    local_boost += pl[3] * falloff * att * (0.45f + 0.55f * nd);
+                    const float b_val = pl[3] * falloff * att * (0.45f + 0.55f * nd);
+                    boost_r += b_val * pl[6];
+                    boost_g += b_val * pl[7];
+                    boost_b += b_val * pl[8];
                 }
-                intensity += local_boost;
+                ir += boost_r;
+                ig += boost_g;
+                ib += boost_b;
             }
 
             const float face_bias = (ny > 0.5f) ? 1.06f
                 : ((ny < -0.5f) ? 0.64f : ((fabsf(nx) > 0.5f) ? 0.84f : 0.94f));
-            const float shade = clamp_f(intensity * face_bias * ao_arr[fi] + emissive[fi], 0.15f, 1.45f);
+            const float ao_fb = face_bias * ao_arr[fi];
+            const float em = emissive[fi];
+            const float shade_r = clamp_f(ir * ao_fb + em, 0.15f, 1.45f);
+            const float shade_g = clamp_f(ig * ao_fb + em, 0.15f, 1.45f);
+            const float shade_b = clamp_f(ib * ao_fb + em, 0.15f, 1.45f);
             const float ff = fog_enabled ? clamp_f((depth - fog_near) * fog_inv_span, 0.0f, 1.0f) : 0.0f;
-            const float sh_inv_ff = shade * (1.0f - ff);
+            const float shr_inv_ff = shade_r * (1.0f - ff);
+            const float shg_inv_ff = shade_g * (1.0f - ff);
+            const float shb_inv_ff = shade_b * (1.0f - ff);
             const float fr_add = fog_r * ff;
             const float fg_add = fog_g * ff;
             const float fb_add = fog_b * ff;
 
             const float *col = colors + (size_t)fi * 3;
-            const uint8_t sr = clamp_u8(col[0] * sh_inv_ff + fr_add);
-            const uint8_t sg = clamp_u8(col[1] * sh_inv_ff + fg_add);
-            const uint8_t sb = clamp_u8(col[2] * sh_inv_ff + fb_add);
+            const uint8_t sr = clamp_u8(col[0] * shr_inv_ff + fr_add);
+            const uint8_t sg = clamp_u8(col[1] * shg_inv_ff + fg_add);
+            const uint8_t sb = clamp_u8(col[2] * shb_inv_ff + fb_add);
 
             int tid = (depth <= lod_dist) ? (int)tex_ids[fi] : -1;
             const uint8_t alp = alphas[fi];
@@ -1453,7 +1471,9 @@ static int pf3d_render_voxel_chunks_impl(
                 dst->max_u = dst->max_v = 1.0f;
             }
 
-            dst->sh_inv_ff = sh_inv_ff;
+            dst->shr_inv_ff = shr_inv_ff;
+            dst->shg_inv_ff = shg_inv_ff;
+            dst->shb_inv_ff = shb_inv_ff;
             dst->fr_add = fr_add;
             dst->fg_add = fg_add;
             dst->fb_add = fb_add;
@@ -1532,6 +1552,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks(
     int light_type,
     float lx, float ly, float lz,
     float l_ambient, float l_diffuse, float l_atten,
+    float l_cr, float l_cg, float l_cb,
     int fog_enabled, float fog_near, float fog_inv_span,
     float fog_r, float fog_g, float fog_b,
     const uint8_t *atlas_rgb,
@@ -1549,7 +1570,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks(
         n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
         c_alphas, c_emissive, c_ao, c_is_tr, c_counts,
         cam_x, cam_y, cam_z, view_mat, near_z, far_z, half_w, half_h, proj_scale,
-        lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten,
+        lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
         fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
         atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
         clear_z, n_dyn_lights, dyn_lights, 1
@@ -1584,6 +1605,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_opaque(
     int light_type,
     float lx, float ly, float lz,
     float l_ambient, float l_diffuse, float l_atten,
+    float l_cr, float l_cg, float l_cb,
     int fog_enabled, float fog_near, float fog_inv_span,
     float fog_r, float fog_g, float fog_b,
     const uint8_t *atlas_rgb,
@@ -1601,7 +1623,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_opaque(
         n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
         c_alphas, c_emissive, c_ao, c_is_tr, c_counts,
         cam_x, cam_y, cam_z, view_mat, near_z, far_z, half_w, half_h, proj_scale,
-        lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten,
+        lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
         fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
         atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
         clear_z, n_dyn_lights, dyn_lights, 0
@@ -1662,335 +1684,8 @@ PF3D_EXPORT int pf3d_render_voxel_translucent_range(
 }
 
 /* ============================================================================
- * 3. BACKWARD-COMPATIBLE DIRECT QUAD & N-GON RASTERIZERS (VoxelWorld & Mesh3D)
+ * 3. DIRECT N-GON & Z-TESTED LINE RASTERIZERS (Mesh3D, Overlays & Wireframes)
  * ============================================================================ */
-
-PF3D_EXPORT void pf3d_rasterize_quads(
-    uint8_t *fb_bgra,
-    int pitch_bytes,
-    float *z_buf,
-    int width,
-    int height,
-    int r_off,
-    int g_off,
-    int b_off,
-    const float *sx,
-    const float *sy,
-    const float *iz,
-    const float *uv_scales,
-    const int32_t *tex_ids,
-    const float *shades,
-    const float *fog_f,
-    float fog_r,
-    float fog_g,
-    float fog_b,
-    const uint8_t *solid_rgb,
-    const uint8_t *alphas,
-    const uint8_t *atlas_rgb,
-    const uint8_t *atlas_alpha,
-    const int32_t *tex_offsets,
-    const int32_t *tex_widths,
-    const int32_t *tex_heights,
-    const uint8_t *tex_cutout,
-    const int32_t *order,
-    int num_draw
-) {
-    const int r_sh = r_off * 8;
-    const int g_sh = g_off * 8;
-    const int b_sh = b_off * 8;
-    uint32_t shaded_lut[1024];
-
-    for (int oi = 0; oi < num_draw; ++oi) {
-        const int i = order[oi];
-        const int base4 = i * 4;
-
-        const float x0 = sx[base4 + 0], y0 = sy[base4 + 0], iz0 = iz[base4 + 0];
-        const float x1 = sx[base4 + 1], y1 = sy[base4 + 1], iz1 = iz[base4 + 1];
-        const float x2 = sx[base4 + 2], y2 = sy[base4 + 2], iz2 = iz[base4 + 2];
-        const float x3 = sx[base4 + 3], y3 = sy[base4 + 3];
-
-        float min_xf = x0, max_xf = x0;
-        if (x1 < min_xf) min_xf = x1; else if (x1 > max_xf) max_xf = x1;
-        if (x2 < min_xf) min_xf = x2; else if (x2 > max_xf) max_xf = x2;
-        if (x3 < min_xf) min_xf = x3; else if (x3 > max_xf) max_xf = x3;
-
-        float min_yf = y0, max_yf = y0;
-        if (y1 < min_yf) min_yf = y1; else if (y1 > max_yf) max_yf = y1;
-        if (y2 < min_yf) min_yf = y2; else if (y2 > max_yf) max_yf = y2;
-        if (y3 < min_yf) min_yf = y3; else if (y3 > max_yf) max_yf = y3;
-
-        const int min_x = min_xf < 0.0f ? 0 : (int)min_xf;
-        const int max_x = max_xf >= (float)width ? width - 1 : (int)max_xf;
-        const int min_y = min_yf < 0.0f ? 0 : (int)min_yf;
-        const int max_y = max_yf >= (float)height ? height - 1 : (int)max_yf;
-        if (min_x > max_x || min_y > max_y) continue;
-
-        const float denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
-        if (fabsf(denom) < 1e-3f) continue;
-
-        const float orient = denom > 0.0f ? 1.0f : -1.0f;
-        const float inv_denom = 1.0f / denom;
-
-        const float a0 = (y1 - y2) * inv_denom;
-        const float b0 = (x2 - x1) * inv_denom;
-        const float c0 = -(a0 * x2 + b0 * y2);
-
-        const float a1 = (y2 - y0) * inv_denom;
-        const float b1 = (x0 - x2) * inv_denom;
-        const float c1 = -(a1 * x2 + b1 * y2);
-
-        const float a2 = -a0 - a1;
-        const float b2 = -b0 - b1;
-        const float c2 = 1.0f - c0 - c1;
-
-        const float az = a0 * iz0 + a1 * iz1 + a2 * iz2;
-        const float bz = b0 * iz0 + b1 * iz1 + b2 * iz2;
-        const float cz = c0 * iz0 + c1 * iz1 + c2 * iz2;
-
-        float ex[4], ey[4], ec[4], inv_ex[4];
-        ex[0] = (y0 - y1) * orient; ey[0] = (x1 - x0) * orient; ec[0] = -(ex[0] * x0 + ey[0] * y0);
-        ex[1] = (y1 - y2) * orient; ey[1] = (x2 - x1) * orient; ec[1] = -(ex[1] * x1 + ey[1] * y1);
-        ex[2] = (y2 - y3) * orient; ey[2] = (x3 - x2) * orient; ec[2] = -(ex[2] * x2 + ey[2] * y2);
-        ex[3] = (y3 - y0) * orient; ey[3] = (x0 - x3) * orient; ec[3] = -(ex[3] * x3 + ey[3] * y3);
-        for (int e = 0; e < 4; ++e) {
-            inv_ex[e] = (fabsf(ex[e]) > 1e-6f) ? (1.0f / ex[e]) : 0.0f;
-        }
-
-        const int tid = tex_ids[i];
-        const uint8_t alp = alphas[i];
-        const int has_cut = (tid >= 0) ? (int)tex_cutout[tid] : 0;
-        const int bw = max_x - min_x + 1;
-        const int bh = max_y - min_y + 1;
-        const int use_tex = (tid >= 0) && ((bw > 3) || (bh > 3) || has_cut);
-
-        const uint8_t sr = solid_rgb[i * 3 + 0];
-        const uint8_t sg = solid_rgb[i * 3 + 1];
-        const uint8_t sb = solid_rgb[i * 3 + 2];
-        const uint32_t solid_packed = pack_pixel(sr, sg, sb, r_sh, g_sh, b_sh);
-
-        const float sh = shades[i];
-        const float ff = fog_f[i];
-        const float sh_inv_ff = sh * (1.0f - ff);
-        const float fr_add = fog_r * ff;
-        const float fg_add = fog_g * ff;
-        const float fb_add = fog_b * ff;
-
-        const float tu = (uv_scales != NULL) ? uv_scales[i * 2 + 0] : 1.0f;
-        const float tv = (uv_scales != NULL) ? uv_scales[i * 2 + 1] : 1.0f;
-
-        int t_off = 0, tw = 1, th = 1, n_texels = 1;
-        int tw_pow2 = 1, th_pow2 = 1;
-        float tw_f = 1.0f, th_f = 1.0f;
-        int use_lut = 0;
-        const uint8_t *t_rgb = atlas_rgb;
-        const uint8_t *t_alp = atlas_alpha;
-
-        if (use_tex) {
-            t_off = tex_offsets[tid];
-            tw = tex_widths[tid];
-            th = tex_heights[tid];
-            tw_pow2 = ((tw & (tw - 1)) == 0);
-            th_pow2 = ((th & (th - 1)) == 0);
-            n_texels = tw * th;
-            tw_f = (float)tw * tu;
-            th_f = (float)th * tv;
-            t_rgb = atlas_rgb + (size_t)t_off * 3;
-            t_alp = atlas_alpha + (size_t)t_off;
-
-            if (alp == 255 && !has_cut && n_texels <= 1024 && (bw * bh) >= 96) {
-                for (int k = 0; k < n_texels; ++k) {
-                    const uint8_t *tc = t_rgb + k * 3;
-                    shaded_lut[k] = pack_pixel(
-                        clamp_u8((float)tc[0] * sh_inv_ff + fr_add),
-                        clamp_u8((float)tc[1] * sh_inv_ff + fg_add),
-                        clamp_u8((float)tc[2] * sh_inv_ff + fb_add),
-                        r_sh, g_sh, b_sh
-                    );
-                }
-                use_lut = 1;
-            }
-        }
-
-        const float au = a2 * iz2 * tw_f, bu = b2 * iz2 * tw_f, cu = c2 * iz2 * tw_f;
-        const float av = a0 * iz0 * th_f, bv = b0 * iz0 * th_f, cv = c0 * iz0 * th_f;
-        const float max_u = tw_f - 1e-3f;
-        const float max_v = th_f - 1e-3f;
-
-        for (int py = min_y; py <= max_y; ++py) {
-            const float yf = (float)py + 0.5f;
-            float xl = (float)min_x + 0.5f;
-            float xr = (float)max_x + 0.5f;
-            int valid_row = 1;
-
-            for (int e = 0; e < 4; ++e) {
-                const float y_term = ey[e] * yf + ec[e];
-                if (ex[e] > 1e-6f) {
-                    const float bound = (-1e-3f - y_term) * inv_ex[e];
-                    if (bound > xl) xl = bound;
-                } else if (ex[e] < -1e-6f) {
-                    const float bound = (-1e-3f - y_term) * inv_ex[e];
-                    if (bound < xr) xr = bound;
-                } else if (y_term < -1e-3f) {
-                    valid_row = 0;
-                    break;
-                }
-            }
-            if (!valid_row || xl > xr) continue;
-
-            int x_start = (int)ceilf(xl - 0.5f);
-            int x_end = (int)floorf(xr - 0.5f);
-            if (x_start < min_x) x_start = min_x;
-            if (x_end > max_x) x_end = max_x;
-            if (x_start > x_end) continue;
-
-            float *z_row = z_buf + (size_t)py * width;
-            uint8_t *fb_row = fb_bgra + (size_t)py * pitch_bytes;
-            uint32_t *fb_u32 = (uint32_t *)fb_row;
-            const float xf0 = (float)x_start + 0.5f;
-            float rz = az * xf0 + bz * yf + cz;
-
-            if (!use_tex) {
-                if (alp == 255) {
-                    for (int px = x_start; px <= x_end; ++px) {
-                        if (rz > z_row[px]) {
-                            fb_u32[px] = solid_packed;
-                            z_row[px] = rz;
-                        }
-                        rz += az;
-                    }
-                } else {
-                    const float pa = (float)alp * (1.0f / 255.0f);
-                    const float ipa = 1.0f - pa;
-                    const float sr_p = (float)sr * pa;
-                    const float sg_p = (float)sg * pa;
-                    const float sb_p = (float)sb * pa;
-                    for (int px = x_start; px <= x_end; ++px) {
-                        if (rz > z_row[px]) {
-                            uint8_t *p = fb_row + px * 4;
-                            p[r_off] = (uint8_t)((float)p[r_off] * ipa + sr_p);
-                            p[g_off] = (uint8_t)((float)p[g_off] * ipa + sg_p);
-                            p[b_off] = (uint8_t)((float)p[b_off] * ipa + sb_p);
-                        }
-                        rz += az;
-                    }
-                }
-            } else if (use_lut) {
-                float ru = au * xf0 + bu * yf + cu;
-                float rv = av * xf0 + bv * yf + cv;
-                int px = x_start;
-                while (px <= x_end) {
-                    int span = x_end - px + 1;
-                    if (span > 8) span = 8;
-                    const float inv0 = 1.0f / rz;
-                    float u_cur = ru * inv0;
-                    float v_cur = rv * inv0;
-                    float du = 0.0f, dv = 0.0f;
-                    if (span > 1) {
-                        const float span_m1 = (float)(span - 1);
-                        const float inv1 = 1.0f / (rz + az * span_m1);
-                        const float u1 = (ru + au * span_m1) * inv1;
-                        const float v1 = (rv + av * span_m1) * inv1;
-                        const float inv_s = 1.0f / span_m1;
-                        du = (u1 - u_cur) * inv_s;
-                        dv = (v1 - v_cur) * inv_s;
-                    }
-                    for (int s = 0; s < span; ++s, ++px) {
-                        if (rz > z_row[px]) {
-                            const int tx = wrap_tex(u_cur, max_u, tw, tw_pow2);
-                            const int ty = wrap_tex(v_cur, max_v, th, th_pow2);
-                            fb_u32[px] = shaded_lut[ty * tw + tx];
-                            z_row[px] = rz;
-                        }
-                        rz += az;
-                        u_cur += du;
-                        v_cur += dv;
-                    }
-                    ru += au * (float)span;
-                    rv += av * (float)span;
-                }
-            } else if (alp == 255 && !has_cut) {
-                float ru = au * xf0 + bu * yf + cu;
-                float rv = av * xf0 + bv * yf + cv;
-                int px = x_start;
-                while (px <= x_end) {
-                    int span = x_end - px + 1;
-                    if (span > 8) span = 8;
-                    const float inv0 = 1.0f / rz;
-                    float u_cur = ru * inv0;
-                    float v_cur = rv * inv0;
-                    float du = 0.0f, dv = 0.0f;
-                    if (span > 1) {
-                        const float span_m1 = (float)(span - 1);
-                        const float inv1 = 1.0f / (rz + az * span_m1);
-                        const float inv_s = 1.0f / span_m1;
-                        du = ((ru + au * span_m1) * inv1 - u_cur) * inv_s;
-                        dv = ((rv + av * span_m1) * inv1 - v_cur) * inv_s;
-                    }
-                    for (int s = 0; s < span; ++s, ++px) {
-                        if (rz > z_row[px]) {
-                            const int tx = wrap_tex(u_cur, max_u, tw, tw_pow2);
-                            const int ty = wrap_tex(v_cur, max_v, th, th_pow2);
-                            const uint8_t *tc = t_rgb + (ty * tw + tx) * 3;
-                            fb_u32[px] = pack_pixel(
-                                clamp_u8((float)tc[0] * sh_inv_ff + fr_add),
-                                clamp_u8((float)tc[1] * sh_inv_ff + fg_add),
-                                clamp_u8((float)tc[2] * sh_inv_ff + fb_add),
-                                r_sh, g_sh, b_sh
-                            );
-                            z_row[px] = rz;
-                        }
-                        rz += az;
-                        u_cur += du;
-                        v_cur += dv;
-                    }
-                    ru += au * (float)span;
-                    rv += av * (float)span;
-                }
-            } else {
-                float ru = au * xf0 + bu * yf + cu;
-                float rv = av * xf0 + bv * yf + cv;
-                const float alp_scale = (float)alp * (1.0f / 65025.0f);
-                const float flat_pa = (float)alp * (1.0f / 255.0f);
-                for (int px = x_start; px <= x_end; ++px) {
-                    if (rz > z_row[px]) {
-                        const float inv_iz = 1.0f / rz;
-                        const int tx = wrap_tex(ru * inv_iz, max_u, tw, tw_pow2);
-                        const int ty = wrap_tex(rv * inv_iz, max_v, th, th_pow2);
-                        const int tidx = ty * tw + tx;
-                        float pa = flat_pa;
-                        if (has_cut) {
-                            const uint8_t ta = t_alp[tidx];
-                            if (ta < 32) {
-                                rz += az; ru += au; rv += av;
-                                continue;
-                            }
-                            pa = (float)ta * alp_scale;
-                        }
-                        const uint8_t *tc = t_rgb + tidx * 3;
-                        const float cr = (float)tc[0] * sh_inv_ff + fr_add;
-                        const float cg = (float)tc[1] * sh_inv_ff + fg_add;
-                        const float cb = (float)tc[2] * sh_inv_ff + fb_add;
-                        uint8_t *p = fb_row + px * 4;
-                        if (pa >= 0.96f) {
-                            p[r_off] = clamp_u8(cr);
-                            p[g_off] = clamp_u8(cg);
-                            p[b_off] = clamp_u8(cb);
-                            z_row[px] = rz;
-                        } else {
-                            const float ipa = 1.0f - pa;
-                            p[r_off] = clamp_u8((float)p[r_off] * ipa + cr * pa);
-                            p[g_off] = clamp_u8((float)p[g_off] * ipa + cg * pa);
-                            p[b_off] = clamp_u8((float)p[b_off] * ipa + cb * pa);
-                        }
-                    }
-                    rz += az;
-                    ru += au;
-                    rv += av;
-                }
-            }
-        }
-    }
-}
 
 PF3D_EXPORT void pf3d_rasterize_polygon(
     uint8_t *fb_bgra,
@@ -2008,7 +1703,9 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
     const float *v_arr,
     int n_verts,
     int tid,
-    float shade,
+    float shade_r,
+    float shade_g,
+    float shade_b,
     float fog_f,
     float fog_r,
     float fog_g,
@@ -2128,7 +1825,9 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
         inv_ex[e] = (fabsf(ex[e]) > 1e-6f) ? (1.0f / ex[e]) : 0.0f;
     }
 
-    const float sh_inv_ff = shade * (1.0f - fog_f);
+    const float shr_inv_ff = shade_r * (1.0f - fog_f);
+    const float shg_inv_ff = shade_g * (1.0f - fog_f);
+    const float shb_inv_ff = shade_b * (1.0f - fog_f);
     const float fr_add = fog_r * fog_f;
     const float fg_add = fog_g * fog_f;
     const float fb_add = fog_b * fog_f;
@@ -2211,9 +1910,9 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
                         pa = (float)ta * alp_scale;
                     }
                     const uint8_t *tc = t_rgb + tidx * 3;
-                    const float cr = (float)tc[0] * sh_inv_ff + fr_add;
-                    const float cg = (float)tc[1] * sh_inv_ff + fg_add;
-                    const float cb = (float)tc[2] * sh_inv_ff + fb_add;
+                    const float cr = (float)tc[0] * shr_inv_ff + fr_add;
+                    const float cg = (float)tc[1] * shg_inv_ff + fg_add;
+                    const float cb = (float)tc[2] * shb_inv_ff + fb_add;
                     uint8_t *p = fb_row + px * 4;
                     if (pa >= 0.96f) {
                         fb_u32[px] = pack_pixel(clamp_u8(cr), clamp_u8(cg), clamp_u8(cb), r_sh, g_sh, b_sh);
@@ -2233,5 +1932,82 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
     }
     if (edge_heap != NULL) {
         free(edge_heap);
+    }
+}
+
+PF3D_EXPORT void pf3d_draw_line_z(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    float x0, float y0, float iz0,
+    float x1, float y1, float iz1,
+    uint8_t r, uint8_t g, uint8_t b,
+    float z_bias_rel,
+    float z_bias_abs
+) {
+    if (width <= 0 || height <= 0) return;
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float diz = iz1 - iz0;
+    float t0 = 0.0f, t1 = 1.0f;
+    const float max_x = (float)(width - 1);
+    const float max_y = (float)(height - 1);
+    const float ps[4] = {-dx, dx, -dy, dy};
+    const float qs[4] = {x0, max_x - x0, y0, max_y - y0};
+
+    for (int i = 0; i < 4; ++i) {
+        const float p = ps[i];
+        const float q = qs[i];
+        if (fabsf(p) < 1e-9f) {
+            if (q < 0.0f) return;
+        } else {
+            const float ratio = q / p;
+            if (p < 0.0f) {
+                if (ratio > t1) return;
+                if (ratio > t0) t0 = ratio;
+            } else {
+                if (ratio < t0) return;
+                if (ratio < t1) t1 = ratio;
+            }
+        }
+    }
+
+    const float cx0 = x0 + t0 * dx;
+    const float cy0 = y0 + t0 * dy;
+    const float ciz0 = iz0 + t0 * diz;
+    const float cx1 = x0 + t1 * dx;
+    const float cy1 = y0 + t1 * dy;
+    const float ciz1 = iz0 + t1 * diz;
+
+    const float adx = fabsf(cx1 - cx0);
+    const float ady = fabsf(cy1 - cy0);
+    int steps = (int)((adx > ady ? adx : ady) + 0.5f);
+    if (steps < 1) steps = 1;
+
+    const float inv_s = 1.0f / (float)steps;
+    const float sx_step = (cx1 - cx0) * inv_s;
+    const float sy_step = (cy1 - cy0) * inv_s;
+    const float siz_step = (ciz1 - ciz0) * inv_s;
+    const uint32_t packed = pack_pixel(r, g, b, r_off * 8, g_off * 8, b_off * 8);
+
+    float fx = cx0;
+    float fy = cy0;
+    float fiz = ciz0;
+    for (int i = 0; i <= steps; ++i) {
+        const int px = clamp_i((int)(fx + 0.5f), 0, width - 1);
+        const int py = clamp_i((int)(fy + 0.5f), 0, height - 1);
+        const float iz_biased = fiz + fiz * z_bias_rel + z_bias_abs;
+        if (iz_biased >= z_buf[(size_t)py * width + px]) {
+            uint32_t *fb_u32 = (uint32_t *)(fb_bgra + (size_t)py * pitch_bytes);
+            fb_u32[px] = packed;
+        }
+        fx += sx_step;
+        fy += sy_step;
+        fiz += siz_step;
     }
 }

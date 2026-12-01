@@ -37,6 +37,7 @@ class Texture2D:
             int(round(float(mean_rgb[2]))),
         )
         self.has_cutout: bool = bool(self.alpha is not None and np.any(self.alpha < 245))
+        self._version: int = 0
         self._surface_cache: pygame.Surface | None = None
 
     @classmethod

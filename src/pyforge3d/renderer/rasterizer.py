@@ -126,7 +126,7 @@ class SoftwareTexturedRasterizer:
     def _get_shaded_texture(
         self,
         texture: Texture2D,
-        shade: float,
+        shade: float | tuple[float, float, float],
         fog_factor: float,
         fog_color: np.ndarray | None,
     ) -> np.ndarray:
@@ -142,8 +142,15 @@ class SoftwareTexturedRasterizer:
             fb = int(fog_factor * 20.0 + 0.5)
         else:
             fb = 0
-        sb = int(shade * 24.0 + 0.5)
-        key = (id(texture), sb, fb)
+        if isinstance(shade, (tuple, list)):
+            sr_f, sg_f, sb_f = float(shade[0]), float(shade[1]), float(shade[2])
+        else:
+            sr_f = sg_f = sb_f = float(shade)
+        sbr = int(sr_f * 24.0 + 0.5)
+        sbg = int(sg_f * 24.0 + 0.5)
+        sbb = int(sb_f * 24.0 + 0.5)
+        tex_ver = getattr(texture, "_version", 0)
+        key = (id(texture), tex_ver, sbr, sbg, sbb, fb)
         cached = self._shade_cache.get(key)
         if cached is not None:
             return cached
@@ -151,8 +158,8 @@ class SoftwareTexturedRasterizer:
         if len(self._shade_cache) > 512:
             self._shade_cache.clear()
 
-        s_val = sb / 24.0
-        src = texture.rgb.astype(np.float32) * s_val
+        s_vec = np.array([sbr / 24.0, sbg / 24.0, sbb / 24.0], dtype=np.float32)
+        src = texture.rgb.astype(np.float32) * s_vec[None, None, :]
         if fb > 0 and fog_color is not None:
             f_val = min(1.0, fb / 20.0)
             src = src * (1.0 - f_val) + fog_color * f_val
@@ -166,7 +173,7 @@ class SoftwareTexturedRasterizer:
         uvs: list[tuple[float, float]] | None = None,
         texture: Texture2D | None = None,
         solid_color: tuple[int, int, int] = (200, 200, 200),
-        shade: float = 1.0,
+        shade: float | tuple[float, float, float] = 1.0,
         fog_factor: float = 0.0,
         fog_color: np.ndarray | None = None,
         alpha: int = 255,
@@ -431,7 +438,7 @@ class SoftwareTexturedRasterizer:
         uv2: tuple[float, float] | None = None,
         texture: Texture2D | None = None,
         solid_color: tuple[int, int, int] = (200, 200, 200),
-        shade: float = 1.0,
+        shade: float | tuple[float, float, float] = 1.0,
         fog_factor: float = 0.0,
         fog_color: np.ndarray | None = None,
         alpha: int = 255,
@@ -455,7 +462,7 @@ class SoftwareTexturedRasterizer:
         uvs: list[tuple[float, float]] | None = None,
         texture: Texture2D | None = None,
         solid_color: tuple[int, int, int] = (200, 200, 200),
-        shade: float = 1.0,
+        shade: float | tuple[float, float, float] = 1.0,
         fog_factor: float = 0.0,
         fog_color: np.ndarray | None = None,
         alpha: int = 255,
@@ -473,6 +480,56 @@ class SoftwareTexturedRasterizer:
             alpha=alpha,
             canonical_uv=canonical_uv,
         )
+
+    def draw_line_z(
+        self,
+        p0: tuple[float, float, float],
+        p1: tuple[float, float, float],
+        color: tuple[int, int, int],
+        z_bias_rel: float = 0.004,
+        z_bias_abs: float = 1e-4,
+    ) -> None:
+        """Draw a Z-tested 3D line segment `(x, y, inv_z)` into `color_buf` using Liang-Barsky clipping."""
+        x0, y0, iz0 = float(p0[0]), float(p0[1]), float(p0[2])
+        x1, y1, iz1 = float(p1[0]), float(p1[1]), float(p1[2])
+        dx = x1 - x0
+        dy = y1 - y0
+        diz = iz1 - iz0
+        t0, t1 = 0.0, 1.0
+        max_x = float(self.width - 1)
+        max_y = float(self.height - 1)
+        for p, q in ((-dx, x0), (dx, max_x - x0), (-dy, y0), (dy, max_y - y0)):
+            if abs(p) < 1e-9:
+                if q < 0.0:
+                    return
+            else:
+                r = q / p
+                if p < 0.0:
+                    if r > t1:
+                        return
+                    if r > t0:
+                        t0 = r
+                else:
+                    if r < t0:
+                        return
+                    if r < t1:
+                        t1 = r
+        cx0 = x0 + t0 * dx
+        cy0 = y0 + t0 * dy
+        ciz0 = iz0 + t0 * diz
+        cx1 = x0 + t1 * dx
+        cy1 = y0 + t1 * dy
+        ciz1 = iz0 + t1 * diz
+
+        steps = max(1, int(max(abs(cx1 - cx0), abs(cy1 - cy0))))
+        ts = np.linspace(0.0, 1.0, steps + 1, dtype=np.float32)
+        pxs = np.clip(np.rint(cx0 + (cx1 - cx0) * ts).astype(np.int32), 0, self.width - 1)
+        pys = np.clip(np.rint(cy0 + (cy1 - cy0) * ts).astype(np.int32), 0, self.height - 1)
+        izs = ciz0 + (ciz1 - ciz0) * ts
+        iz_biased = izs + izs * float(z_bias_rel) + float(z_bias_abs)
+        vis = iz_biased >= self.z_buf[pys, pxs]
+        if np.any(vis):
+            self.color_buf[pys[vis], pxs[vis]] = color
 
     def blit_to_screen(self, screen: pygame.Surface) -> None:
         """Upload the NumPy framebuffer to pygame and scale crisply onto `screen`."""

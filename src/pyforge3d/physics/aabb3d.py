@@ -78,6 +78,7 @@ class VoxelPhysicsBody:
         gravity: float = 20.0,
         jump_speed: float = 7.5,
         eye_offset_y: float = 0.65,
+        max_fall_speed: float = 50.0,
     ) -> None:
         self.aabb = AABB3D(
             x=float(position[0]),
@@ -93,6 +94,7 @@ class VoxelPhysicsBody:
         self.gravity: float = float(gravity)
         self.jump_speed: float = float(jump_speed)
         self.eye_offset_y: float = float(eye_offset_y)
+        self.max_fall_speed: float = max(1.0, float(max_fall_speed))
         self.on_ground: bool = False
 
     @property
@@ -118,7 +120,7 @@ class VoxelPhysicsBody:
         """Return True if placing a block at (bx, by, bz) would intersect this physics body."""
         return self.aabb.intersects_voxel(int(bx), int(by), int(bz))
 
-    def _collides_with_world(self, world: VoxelWorld) -> bool:
+    def _colliding_bounds(self, world: VoxelWorld) -> tuple[int, int, int, int, int, int] | None:
         eps = 1e-4
         x0 = math.floor(self.aabb.min_x + eps)
         x1 = math.floor(self.aabb.max_x - eps)
@@ -128,45 +130,97 @@ class VoxelPhysicsBody:
         z1 = math.floor(self.aabb.max_z - eps)
 
         is_solid_fn = getattr(world, "is_solid", None)
+        hit = False
+        min_bx = 10**9
+        max_bx = -10**9
+        min_by = 10**9
+        max_by = -10**9
+        min_bz = 10**9
+        max_bz = -10**9
         for bx in range(x0, x1 + 1):
             for by in range(y0, y1 + 1):
                 for bz in range(z0, z1 + 1):
-                    if is_solid_fn is not None:
-                        if is_solid_fn(bx, by, bz):
-                            return True
-                    elif (bx, by, bz) in world.blocks:
-                        return True
-        return False
+                    solid = is_solid_fn(bx, by, bz) if is_solid_fn is not None else ((bx, by, bz) in world.blocks)
+                    if solid:
+                        hit = True
+                        if bx < min_bx:
+                            min_bx = bx
+                        if bx > max_bx:
+                            max_bx = bx
+                        if by < min_by:
+                            min_by = by
+                        if by > max_by:
+                            max_by = by
+                        if bz < min_bz:
+                            min_bz = bz
+                        if bz > max_bz:
+                            max_bz = bz
+        if not hit:
+            return None
+        return (min_bx, max_bx, min_by, max_by, min_bz, max_bz)
+
+    def _collides_with_world(self, world: VoxelWorld) -> bool:
+        return self._colliding_bounds(world) is not None
 
     def step(self, world: VoxelWorld, dt: float, move_x: float = 0.0, move_z: float = 0.0) -> tuple[float, float, float]:
-        """Advance physics by dt seconds with per-axis voxel collision resolution."""
+        """Advance physics by dt seconds with substepping, flush voxel snapping, and per-axis collision resolution."""
         dt = max(0.0, min(0.1, float(dt)))
-        self.vx = float(move_x)
-        self.vz = float(move_z)
-        self.vy -= self.gravity * dt
+        if dt == 0.0:
+            return self.position
 
-        # Resolve X axis
-        dx = self.vx * dt
-        self.aabb.x += dx
-        if self._collides_with_world(world):
-            self.aabb.x -= dx
-            self.vx = 0.0
+        half_w = self.aabb.width * 0.5
+        half_h = self.aabb.height * 0.5
+        half_d = self.aabb.depth * 0.5
+        mx = float(move_x)
+        mz = float(move_z)
+        max_v = max(abs(mx), abs(mz), min(self.max_fall_speed, abs(self.vy) + self.gravity * dt))
+        n_sub = max(1, int(math.ceil((max_v * dt) / 0.4)))
+        sub_dt = dt / n_sub
 
-        # Resolve Z axis
-        dz = self.vz * dt
-        self.aabb.z += dz
-        if self._collides_with_world(world):
-            self.aabb.z -= dz
-            self.vz = 0.0
+        on_ground_any = False
+        for _ in range(n_sub):
+            self.vx = mx
+            self.vz = mz
+            self.vy = max(-self.max_fall_speed, self.vy - self.gravity * sub_dt)
 
-        # Resolve Y axis
-        dy = self.vy * dt
-        self.aabb.y += dy
-        self.on_ground = False
-        if self._collides_with_world(world):
-            self.aabb.y -= dy
-            if self.vy < 0.0:
-                self.on_ground = True
-            self.vy = 0.0
+            # Resolve X axis
+            dx = self.vx * sub_dt
+            if dx != 0.0:
+                self.aabb.x += dx
+                bounds = self._colliding_bounds(world)
+                if bounds is not None:
+                    if dx > 0.0:
+                        self.aabb.x = bounds[0] - half_w
+                    else:
+                        self.aabb.x = bounds[1] + 1.0 + half_w
+                    self.vx = 0.0
 
+            # Resolve Z axis
+            dz = self.vz * sub_dt
+            if dz != 0.0:
+                self.aabb.z += dz
+                bounds = self._colliding_bounds(world)
+                if bounds is not None:
+                    if dz > 0.0:
+                        self.aabb.z = bounds[4] - half_d
+                    else:
+                        self.aabb.z = bounds[5] + 1.0 + half_d
+                    self.vz = 0.0
+
+            # Resolve Y axis
+            dy = self.vy * sub_dt
+            on_ground_sub = False
+            if dy != 0.0:
+                self.aabb.y += dy
+                bounds = self._colliding_bounds(world)
+                if bounds is not None:
+                    if dy < 0.0:
+                        self.aabb.y = bounds[3] + 1.0 + half_h
+                        on_ground_sub = True
+                    else:
+                        self.aabb.y = bounds[2] - half_h
+                    self.vy = 0.0
+            on_ground_any = on_ground_sub
+
+        self.on_ground = on_ground_any
         return self.position

@@ -88,6 +88,16 @@ class TextureAtlas:
         np.copyto(target.rgb, src_rgb)
         if src_alp is not None and target.alpha is not None:
             np.copyto(target.alpha, src_alp)
+            target.has_cutout = bool(np.any(target.alpha < 245))
+
+        mean_rgb = target.rgb.reshape(-1, 3).mean(axis=0)
+        target.avg_color = (
+            int(round(float(mean_rgb[0]))),
+            int(round(float(mean_rgb[1]))),
+            int(round(float(mean_rgb[2]))),
+        )
+        target._surface_cache = None
+        target._version = getattr(target, "_version", 0) + 1
 
         if tid is None:
             return False

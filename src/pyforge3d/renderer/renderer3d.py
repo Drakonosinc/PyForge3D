@@ -58,7 +58,7 @@ class Renderer3D:
         light: DirectionalLight | PointLight | None = None,
         fog: Fog3D | None = None,
         voxel_outline_color: tuple[int, int, int] | None = (18, 28, 48),
-        textured: bool = False,
+        textured: bool = True,
         render_scale: float = 0.65,
         texture_lod_distance: float = 28.0,
         use_native: bool = True,
@@ -74,7 +74,7 @@ class Renderer3D:
         self.use_native: bool = bool(use_native)
         self.chunk_rebuild_budget_ms: float | None = None
         self.dynamic_lights: list[PointLight] = []
-        self._dyn_light_buf: np.ndarray = np.empty((32, 6), dtype=np.float32)
+        self._dyn_light_buf: np.ndarray = np.empty((32, 9), dtype=np.float32)
         self.last_rendered_faces: int = 0
         self._sky_cache_key = None
         self._sky_cache_surf: pygame.Surface | None = None
@@ -210,20 +210,26 @@ class Renderer3D:
             r = max(0.5, float(getattr(pl, "radius", 14.0)))
             buf[i, 4] = r * r
             buf[i, 5] = float(pl.attenuation)
+            col = getattr(pl, "color", (255, 255, 255))
+            buf[i, 6] = float(col[0]) / 255.0
+            buf[i, 7] = float(col[1]) / 255.0
+            buf[i, 8] = float(col[2]) / 255.0
         return n, buf
 
     @staticmethod
-    def _sample_dynamic_lights_single(
-        center: np.ndarray,
-        normal: np.ndarray,
+    def _sample_dynamic_lights_rgb(
+        cx: float,
+        cy: float,
+        cz: float,
+        nx: float,
+        ny: float,
+        nz: float,
         n_dyn: int,
         dyn_buf: np.ndarray,
-    ) -> float:
+    ) -> tuple[float, float, float]:
         if n_dyn <= 0:
-            return 0.0
-        cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
-        nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
-        boost = 0.0
+            return (0.0, 0.0, 0.0)
+        br = bg = bb = 0.0
         for i in range(n_dyn):
             dlx = float(dyn_buf[i, 0]) - cx
             dly = float(dyn_buf[i, 1]) - cy
@@ -236,8 +242,11 @@ class Renderer3D:
             att = 1.0 / (1.0 + float(dyn_buf[i, 5]) * dist2)
             inv_d = 1.0 / (math.sqrt(dist2) + 1e-4)
             nd = max(0.0, (nx * dlx + ny * dly + nz * dlz) * inv_d)
-            boost += float(dyn_buf[i, 3]) * falloff * att * (0.45 + 0.55 * nd)
-        return boost
+            b_val = float(dyn_buf[i, 3]) * falloff * att * (0.45 + 0.55 * nd)
+            br += b_val * float(dyn_buf[i, 6])
+            bg += b_val * float(dyn_buf[i, 7])
+            bb += b_val * float(dyn_buf[i, 8])
+        return (br, bg, bb)
 
     def render_scene(
         self,
@@ -285,6 +294,7 @@ class Renderer3D:
             scene=scene,
             voxel_world=voxel_world,
             highlight_hit=highlight_hit,
+            dynamic_lights=dynamic_lights,
         )
 
     def _fetch_voxel_data(
@@ -433,26 +443,67 @@ class Renderer3D:
                     self._c_is_tr[0] = tr_c.ctypes.data
                     self._c_counts[0] = len(q_c)
 
-        # Extract light scalars (supports both DirectionalLight and PointLight agnostically)
+    def _extract_light_params(self) -> tuple[int, float, float, float, float, float, float, float, float, float]:
         if isinstance(self.light, PointLight):
-            light_type = 1
-            lx, ly, lz = float(self.light.position[0]), float(self.light.position[1]), float(self.light.position[2])
-            l_ambient = float(self.light.ambient)
-            l_diffuse = float(self.light.intensity)
-            l_atten = float(self.light.attenuation)
-        else:
-            light_type = 0
-            tl = self.light.to_light_dir
-            lx, ly, lz = float(tl[0]), float(tl[1]), float(tl[2])
-            l_ambient = float(self.light.ambient)
-            l_diffuse = float(self.light.diffuse)
-            l_atten = 0.0
+            col = getattr(self.light, "color", (255, 255, 255))
+            return (
+                1,
+                float(self.light.position[0]),
+                float(self.light.position[1]),
+                float(self.light.position[2]),
+                float(self.light.ambient),
+                float(self.light.intensity),
+                float(self.light.attenuation),
+                float(col[0]) / 255.0,
+                float(col[1]) / 255.0,
+                float(col[2]) / 255.0,
+            )
+        tl = self.light.to_light_dir
+        return (
+            0,
+            float(tl[0]),
+            float(tl[1]),
+            float(tl[2]),
+            float(self.light.ambient),
+            float(self.light.diffuse),
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+        )
 
-        n_dyn_lights, dyn_buf = self._pack_dynamic_lights(cam_pos, dynamic_lights)
+    def _prepare_scene_and_overlays(
+        self,
+        scene: Scene3D | None,
+        block_overlays: dict[tuple[int, int, int], Texture2D] | None,
+        cam_pos: np.ndarray,
+        view_mat: np.ndarray,
+        near_z: float,
+        far_z: float,
+        half_w: float,
+        half_h: float,
+        proj_scale: float,
+        rw: int,
+        rh: int,
+        n_dyn_lights: int,
+        dyn_buf: np.ndarray,
+        atlas: TextureAtlas | None = None,
+        painter_mode: bool = False,
+    ) -> tuple[list[tuple], list[tuple], list[tuple], int]:
+        opaque_polys: list[tuple] = []
+        tr_polys: list[tuple] = []
+        line_entries: list[tuple] = []
+        total_faces = 0
 
-        # Prepare Scene3D Mesh3D polygons with fast per-mesh frustum culling & scalar face math!
-        mesh_polys: list[tuple] = []
-        mesh_tr_polys: list[tuple] = []
+        light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb = self._extract_light_params()
+        fog_enabled = self.fog.enabled
+        fog_near = self.fog.near
+        fog_inv_span = 1.0 / max(1e-5, self.fog.far - self.fog.near)
+        fog_r = float(self.fog.color[0])
+        fog_g = float(self.fog.color[1])
+        fog_b = float(self.fog.color[2])
+        near_safe = near_z * 0.5
+
         if scene is not None and scene.meshes:
             cam_xf, cam_yf, cam_zf = float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2])
             vm00, vm01, vm02 = float(view_mat[0, 0]), float(view_mat[0, 1]), float(view_mat[0, 2])
@@ -462,12 +513,10 @@ class Renderer3D:
             tan_hy_m = half_h / max(1e-5, proj_scale) + 0.25
             sec_hx_m = math.sqrt(1.0 + tan_hx_m * tan_hx_m)
             sec_hy_m = math.sqrt(1.0 + tan_hy_m * tan_hy_m)
-            near_safe = near_z * 0.5
 
             for mesh in scene.meshes:
                 if not mesh.visible or len(mesh.faces) == 0:
                     continue
-                # Fast bounding-sphere frustum check BEFORE world matrix vertex transform!
                 tr_m = mesh.transform
                 mdx = tr_m.x - cam_xf
                 mdy = tr_m.y - cam_yf
@@ -489,49 +538,83 @@ class Renderer3D:
                     continue
 
                 mesh_alp = int(getattr(mesh, "alpha", 255))
-                face_textures = getattr(mesh, "face_textures", None)
-                face_uvs = getattr(mesh, "face_uvs", None)
+                face_textures = getattr(mesh, "face_textures", None) if not painter_mode else None
+                face_uvs = getattr(mesh, "face_uvs", None) if not painter_mode else None
                 do_bfc = mesh.backface_culling and not mesh.wireframe
+                is_wire = bool(mesh.wireframe)
+                outline_c = mesh.outline_color
                 vw_list = verts_w.tolist()
                 vc_list = verts_c.tolist()
                 fcols = mesh.face_colors
 
-                for f_idx, face in enumerate(mesh.faces):
+                faces_seq = mesh.faces
+                use_vec = False
+                normals_w_list: list[list[float]] = []
+                centers_w_list: list[list[float]] = []
+                if len(faces_seq) >= 32:
+                    try:
+                        faces_arr = np.asarray(faces_seq, dtype=np.int32)
+                        if faces_arr.ndim == 2 and faces_arr.shape[1] >= 3:
+                            p0 = verts_w[faces_arr[:, 0]]
+                            p1 = verts_w[faces_arr[:, 1]]
+                            p2 = verts_w[faces_arr[:, 2]]
+                            normals_w = compute_face_normals(p0, p1, p2)
+                            centers_w = verts_w[faces_arr].mean(axis=1)
+                            zc_all = verts_c[:, 2][faces_arr]
+                            vis_mask = (zc_all.max(axis=1) >= near_z) & (zc_all.min(axis=1) <= far_z)
+                            if do_bfc:
+                                vis_mask &= np.einsum("ij,ij->i", normals_w, centers_w - cam_pos[None, :]) < 0.0
+                            active_indices = np.flatnonzero(vis_mask).tolist()
+                            normals_w_list = normals_w.tolist()
+                            centers_w_list = centers_w.tolist()
+                            use_vec = True
+                        else:
+                            active_indices = range(len(faces_seq))
+                    except ValueError:
+                        active_indices = range(len(faces_seq))
+                else:
+                    active_indices = range(len(faces_seq))
+
+                for f_idx in active_indices:
+                    face = faces_seq[f_idx]
                     nf = len(face)
                     if nf < 3:
                         continue
-                    i0, i1, i2 = face[0], face[1], face[2]
-                    p0x, p0y, p0z = vw_list[i0]
-                    p1x, p1y, p1z = vw_list[i1]
-                    p2x, p2y, p2z = vw_list[i2]
-                    e1x, e1y, e1z = p1x - p0x, p1y - p0y, p1z - p0z
-                    e2x, e2y, e2z = p2x - p0x, p2y - p0y, p2z - p0z
-                    nx = e1y * e2z - e1z * e2y
-                    ny = e1z * e2x - e1x * e2z
-                    nz = e1x * e2y - e1y * e2x
-                    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
-                    if nlen > 1e-8:
-                        inv_n = 1.0 / nlen
-                        nx *= inv_n
-                        ny *= inv_n
-                        nz *= inv_n
+                    if use_vec:
+                        nx, ny, nz = normals_w_list[f_idx]
+                        cw_x, cw_y, cw_z = centers_w_list[f_idx]
                     else:
-                        nx, ny, nz = 0.0, 1.0, 0.0
+                        i0, i1, i2 = face[0], face[1], face[2]
+                        p0x, p0y, p0z = vw_list[i0]
+                        p1x, p1y, p1z = vw_list[i1]
+                        p2x, p2y, p2z = vw_list[i2]
+                        e1x, e1y, e1z = p1x - p0x, p1y - p0y, p1z - p0z
+                        e2x, e2y, e2z = p2x - p0x, p2y - p0y, p2z - p0z
+                        nx = e1y * e2z - e1z * e2y
+                        ny = e1z * e2x - e1x * e2z
+                        nz = e1x * e2y - e1y * e2x
+                        nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+                        if nlen > 1e-8:
+                            inv_n = 1.0 / nlen
+                            nx *= inv_n
+                            ny *= inv_n
+                            nz *= inv_n
+                        else:
+                            nx, ny, nz = 0.0, 1.0, 0.0
 
-                    # Scalar center in world space
-                    cw_x = cw_y = cw_z = 0.0
-                    for vi in face:
-                        vx_w, vy_w, vz_w = vw_list[vi]
-                        cw_x += vx_w
-                        cw_y += vy_w
-                        cw_z += vz_w
-                    inv_nf = 1.0 / nf
-                    cw_x *= inv_nf
-                    cw_y *= inv_nf
-                    cw_z *= inv_nf
+                        cw_x = cw_y = cw_z = 0.0
+                        for vi in face:
+                            vx_w, vy_w, vz_w = vw_list[vi]
+                            cw_x += vx_w
+                            cw_y += vy_w
+                            cw_z += vz_w
+                        inv_nf = 1.0 / nf
+                        cw_x *= inv_nf
+                        cw_y *= inv_nf
+                        cw_z *= inv_nf
 
-                    if do_bfc and (nx * (cw_x - cam_xf) + ny * (cw_y - cam_yf) + nz * (cw_z - cam_zf)) >= 0.0:
-                        continue
+                        if do_bfc and (nx * (cw_x - cam_xf) + ny * (cw_y - cam_yf) + nz * (cw_z - cam_zf)) >= 0.0:
+                            continue
 
                     min_zc = 1e30
                     max_zc = -1e30
@@ -567,8 +650,10 @@ class Renderer3D:
                         iz_a = (1.0 / z_s).astype(np.float32)
                         px_a = (half_w + poly_c[:, 0] * iz_a * proj_scale).astype(np.float32)
                         py_a = (half_h - poly_c[:, 1] * iz_a * proj_scale).astype(np.float32)
+                        if float(px_a.max()) < 0.0 or float(px_a.min()) >= rw or float(py_a.max()) < 0.0 or float(py_a.min()) >= rh:
+                            continue
                     else:
-                        nv_out = nf
+                        inv_nf = 1.0 / nf
                         cc_x *= inv_nf
                         cc_y *= inv_nf
                         cc_z *= inv_nf
@@ -587,45 +672,57 @@ class Renderer3D:
                         px_a = np.asarray(px_l, dtype=np.float32)
                         py_a = np.asarray(py_l, dtype=np.float32)
                         iz_a = np.asarray(iz_l, dtype=np.float32)
-
-                    if min_zc < near_z:
-                        if float(px_a.max()) < 0.0 or float(px_a.min()) >= rw or float(py_a.max()) < 0.0 or float(py_a.min()) >= rh:
-                            continue
+                        nv_out = nf
 
                     if light_type == 0:
                         dot_l = nx * lx + ny * ly + nz * lz
-                        intensity = min(1.15, l_ambient + l_diffuse * (dot_l if dot_l > 0.0 else 0.0))
+                        diff_l = l_diffuse * (dot_l if dot_l > 0.0 else 0.0)
+                        ir = min(1.15, l_ambient + diff_l * l_cr)
+                        ig = min(1.15, l_ambient + diff_l * l_cg)
+                        ib = min(1.15, l_ambient + diff_l * l_cb)
                     else:
                         dlx, dly, dlz = lx - cw_x, ly - cw_y, lz - cw_z
                         dist2 = dlx * dlx + dly * dly + dlz * dlz
                         dot_l = max(0.0, (nx * dlx + ny * dly + nz * dlz) / (math.sqrt(dist2) + 1e-6))
-                        intensity = min(1.2, l_ambient + l_diffuse * dot_l / (1.0 + l_atten * dist2))
+                        diff_l = l_diffuse * dot_l / (1.0 + l_atten * dist2)
+                        ir = min(1.2, l_ambient + diff_l * l_cr)
+                        ig = min(1.2, l_ambient + diff_l * l_cg)
+                        ib = min(1.2, l_ambient + diff_l * l_cb)
 
                     if n_dyn_lights > 0:
-                        for li in range(n_dyn_lights):
-                            dlx = float(dyn_buf[li, 0]) - cw_x
-                            dly = float(dyn_buf[li, 1]) - cw_y
-                            dlz = float(dyn_buf[li, 2]) - cw_z
-                            dist2 = dlx * dlx + dly * dly + dlz * dlz
-                            r2 = float(dyn_buf[li, 4])
-                            if dist2 >= r2:
-                                continue
-                            fall = 1.0 - dist2 / r2
-                            att = 1.0 / (1.0 + float(dyn_buf[li, 5]) * dist2)
-                            nd = max(0.0, (nx * dlx + ny * dly + nz * dlz) / (math.sqrt(dist2) + 1e-4))
-                            intensity += float(dyn_buf[li, 3]) * fall * att * (0.45 + 0.55 * nd)
-                        if intensity > 1.45:
-                            intensity = 1.45
+                        dbr, dbg, dbb = self._sample_dynamic_lights_rgb(
+                            cw_x, cw_y, cw_z, nx, ny, nz, n_dyn_lights, dyn_buf
+                        )
+                        ir = min(1.45, ir + dbr)
+                        ig = min(1.45, ig + dbg)
+                        ib = min(1.45, ib + dbb)
 
                     fog_f_m = min(1.0, max(0.0, (d_val - fog_near) * fog_inv_span)) if fog_enabled else 0.0
-                    sh_if = intensity * (1.0 - fog_f_m)
+                    one_m_ff = 1.0 - fog_f_m
                     br, bg, bb = float(fcols[f_idx, 0]), float(fcols[f_idx, 1]), float(fcols[f_idx, 2])
-                    sr_m = max(0, min(255, int(br * sh_if + fog_r * fog_f_m)))
-                    sg_m = max(0, min(255, int(bg * sh_if + fog_g * fog_f_m)))
-                    sb_m = max(0, min(255, int(bb * sh_if + fog_b * fog_f_m)))
+                    sr_m = max(0, min(255, int(br * ir * one_m_ff + fog_r * fog_f_m)))
+                    sg_m = max(0, min(255, int(bg * ig * one_m_ff + fog_g * fog_f_m)))
+                    sb_m = max(0, min(255, int(bb * ib * one_m_ff + fog_b * fog_f_m)))
+
+                    if not painter_mode and (is_wire or outline_c is not None):
+                        er, eg, eb = outline_c if outline_c is not None else (sr_m, sg_m, sb_m)
+                        px_list = px_a.tolist()
+                        py_list = py_a.tolist()
+                        iz_list = iz_a.tolist()
+                        for k_e in range(nv_out):
+                            kn = k_e + 1 if k_e + 1 < nv_out else 0
+                            line_entries.append((
+                                px_list[k_e], py_list[k_e], iz_list[k_e],
+                                px_list[kn], py_list[kn], iz_list[kn],
+                                er, eg, eb,
+                            ))
+
+                    if not painter_mode and is_wire:
+                        total_faces += 1
+                        continue
 
                     if f_tex is not None and f_uv is not None:
-                        tid_m = atlas.register(f_tex)
+                        tid_m = atlas.register(f_tex) if atlas is not None else -1
                         u_a = np.ascontiguousarray(f_uv[:, 0], dtype=np.float32)
                         v_a = np.ascontiguousarray(f_uv[:, 1], dtype=np.float32)
                         is_tr_m = (mesh_alp < 255) or f_tex.has_cutout
@@ -636,19 +733,23 @@ class Renderer3D:
                             iz_a,
                             u_a,
                             v_a,
-                            nv_out,
+                            f_tex,
                             tid_m,
-                            max(0.25, min(1.35, intensity * 1.05)),
+                            max(0.25, min(1.35, ir * 1.05)),
+                            max(0.25, min(1.35, ig * 1.05)),
+                            max(0.25, min(1.35, ib * 1.05)),
                             fog_f_m,
                             sr_m,
                             sg_m,
                             sb_m,
                             mesh_alp,
+                            outline_c,
+                            is_wire,
                         )
                         if is_tr_m:
-                            mesh_tr_polys.append(entry_m)
+                            tr_polys.append(entry_m)
                         else:
-                            mesh_polys.append(entry_m)
+                            opaque_polys.append(entry_m)
                     else:
                         entry_m = (
                             d_val,
@@ -657,28 +758,31 @@ class Renderer3D:
                             iz_a,
                             None,
                             None,
-                            nv_out,
+                            None,
                             -1,
+                            1.0,
+                            1.0,
                             1.0,
                             0.0,
                             sr_m,
                             sg_m,
                             sb_m,
                             mesh_alp,
+                            outline_c,
+                            is_wire,
                         )
-                        if mesh_alp < 255:
-                            mesh_tr_polys.append(entry_m)
+                        if mesh_alp < 255 and not painter_mode:
+                            tr_polys.append(entry_m)
                         else:
-                            mesh_polys.append(entry_m)
+                            opaque_polys.append(entry_m)
                     total_faces += 1
 
-        # Prepare Z-buffered Voxel Block Overlays / Decals (e.g. damage cracks, frost, runes)
-        if block_overlays:
+        if block_overlays and not painter_mode:
             pad = 0.008
             for (bx, by, bz), ov_tex in block_overlays.items():
                 if ov_tex is None:
                     continue
-                tid_ov = atlas.register(ov_tex)
+                tid_ov = atlas.register(ov_tex) if atlas is not None else -1
                 base_off = np.array([float(bx), float(by), float(bz)], dtype=np.float32)
                 for (nx, ny, nz), unit_quad in _VOXEL_FACES:
                     n_vec = np.array([float(nx), float(ny), float(nz)], dtype=np.float32)
@@ -693,32 +797,187 @@ class Renderer3D:
                     ov_uv = CANONICAL_QUAD_UV
                     if float(np.min(z_c)) < near_z:
                         q_c, ov_uv = clip_textured_polygon_near_plane(q_c, ov_uv, near_z)
-                        if len(q_c) < 3 or len(q_c) > 8:
+                        if len(q_c) < 3:
                             continue
                     d_val = float(np.linalg.norm(q_c.mean(axis=0)))
-                    z_s = np.maximum(q_c[:, 2], near_z * 0.5)
+                    z_s = np.maximum(q_c[:, 2], near_safe)
                     iz_a = (1.0 / z_s).astype(np.float32)
                     px_a = (half_w + q_c[:, 0] * iz_a * proj_scale).astype(np.float32)
                     py_a = (half_h - q_c[:, 1] * iz_a * proj_scale).astype(np.float32)
                     if float(px_a.max()) < 0.0 or float(px_a.min()) >= rw or float(py_a.max()) < 0.0 or float(py_a.min()) >= rh:
                         continue
-                    straddle_tr.append((
+                    tr_polys.append((
                         d_val,
                         np.ascontiguousarray(px_a),
                         np.ascontiguousarray(py_a),
                         np.ascontiguousarray(iz_a),
                         np.ascontiguousarray(ov_uv[:, 0], dtype=np.float32),
                         np.ascontiguousarray(ov_uv[:, 1], dtype=np.float32),
-                        len(q_c),
+                        ov_tex,
                         tid_ov,
+                        1.0,
+                        1.0,
                         1.0,
                         0.0,
                         255,
                         255,
                         255,
                         255,
+                        None,
+                        False,
                     ))
                     total_faces += 1
+
+        return opaque_polys, tr_polys, line_entries, total_faces
+
+    def _render_scene_textured_native(
+        self,
+        screen: pygame.Surface,
+        camera: Camera3D,
+        scene: Scene3D | None = None,
+        voxel_world: VoxelWorld | ChunkedVoxelWorld | None = None,
+        highlight_hit: VoxelHit | None = None,
+        sky_dome: SkyDome3D | None = None,
+        block_overlays: dict[tuple[int, int, int], Texture2D] | None = None,
+        dynamic_lights: list[PointLight] | None = None,
+    ) -> int:
+        """
+        Zero-copy SDL + Single-Call C99 Batched Scanline Z-Buffer Pipeline.
+        Eliminates all per-face Python loops and all full-screen array3d/blit_array transposes!
+        """
+        assert NATIVE_LIB is not None
+        scr_w, scr_h = screen.get_size()
+        self.width, self.height = scr_w, scr_h
+        rast = self._get_rasterizer(scr_w, scr_h)
+        rw, rh = rast.width, rast.height
+        surf = rast.surface
+
+        # 1. Draw sky directly onto the 32-bit SDL surface (zero array3d copy!)
+        if sky_dome is not None:
+            sky_dome.draw(surf, camera)
+        else:
+            if screen.get_size() != (rw, rh):
+                pygame.transform.scale(screen, (rw, rh), surf)
+            else:
+                surf.blit(screen, (0, 0))
+
+        half_w = rw * 0.5
+        half_h = rh * 0.5
+        focal = 1.0 / math.tan(math.radians(camera.fov) * 0.5)
+        proj_scale = focal * half_h
+
+        cam_pos = camera.position
+        view_mat = np.ascontiguousarray(camera.get_view_matrix_3x3(), dtype=np.float32)
+        near_z = camera.near
+        far_z = camera.far
+        fog_enabled = self.fog.enabled
+        fog_near = self.fog.near
+        fog_span = max(1e-5, self.fog.far - self.fog.near)
+        fog_inv_span = 1.0 / fog_span
+        fog_r = float(self.fog.color[0])
+        fog_g = float(self.fog.color[1])
+        fog_b = float(self.fog.color[2])
+        lod_dist = self.texture_lod_distance
+
+        shifts = surf.get_shifts()
+        r_off = int(shifts[0]) >> 3
+        g_off = int(shifts[1]) >> 3
+        b_off = int(shifts[2]) >> 3
+        pitch = int(surf.get_pitch())
+        z_ptr = rast.z_buf.ctypes.data
+
+        atlas: TextureAtlas = self._empty_atlas
+        total_faces = 0
+
+        # Collect visible voxel chunks with ZERO np.concatenate & ZERO per-quad NumPy allocations!
+        n_chunks = 0
+        _keep_refs: list[Any] = []
+        if voxel_world is not None:
+            if hasattr(voxel_world, "get_visible_chunks"):
+                vis_chunks, atlas = voxel_world.get_visible_chunks(
+                    cam_pos,
+                    view_mat,
+                    near_z,
+                    far_z,
+                    half_w,
+                    half_h,
+                    proj_scale,
+                    rebuild_budget_ms=self.chunk_rebuild_budget_ms,
+                )
+                n_chunks = len(vis_chunks)
+                if n_chunks > 0:
+                    self._ensure_chunk_ptr_bufs(n_chunks)
+                    cq = self._c_quads
+                    cn = self._c_normals
+                    cc = self._c_colors
+                    cu = self._c_uvs
+                    ct = self._c_tids
+                    ca = self._c_alphas
+                    ce = self._c_emissive
+                    cao = self._c_ao
+                    ctr = self._c_is_tr
+                    cnt = self._c_counts
+                    for idx_c, ch in enumerate(vis_chunks):
+                        cq[idx_c] = ch.quads.ctypes.data
+                        cn[idx_c] = ch.normals.ctypes.data
+                        cc[idx_c] = ch.colors.ctypes.data
+                        cu[idx_c] = ch.uv_scales.ctypes.data
+                        ct[idx_c] = ch.tex_ids.ctypes.data
+                        ca[idx_c] = ch.alphas.ctypes.data
+                        ce[idx_c] = ch.emissive.ctypes.data
+                        cao[idx_c] = ch.ao.ctypes.data
+                        ctr[idx_c] = ch.is_translucent.ctypes.data
+                        cnt[idx_c] = len(ch.quads)
+            else:
+                data = voxel_world.get_culled_render_data()
+                atlas = data.get("atlas", self._empty_atlas)
+                quads_w = data["quads"]
+                if len(quads_w) > 0:
+                    self._ensure_chunk_ptr_bufs(1)
+                    n_chunks = 1
+                    q_c = np.ascontiguousarray(quads_w, dtype=np.float32)
+                    n_c = np.ascontiguousarray(data["normals"], dtype=np.float32)
+                    c_c = np.ascontiguousarray(data["colors"], dtype=np.float32)
+                    uv_raw = data.get("uv_scales")
+                    uv_c = np.ascontiguousarray(uv_raw, dtype=np.float32) if uv_raw is not None else None
+                    t_c = np.ascontiguousarray(data["tex_ids"], dtype=np.int32)
+                    a_c = np.ascontiguousarray(data["alphas"], dtype=np.uint8)
+                    e_c = np.ascontiguousarray(data["emissive"], dtype=np.float32)
+                    ao_c = np.ascontiguousarray(data["ao"], dtype=np.float32)
+                    tr_c = np.ascontiguousarray(data["is_translucent"], dtype=np.uint8)
+                    _keep_refs.extend((q_c, n_c, c_c, uv_c, t_c, a_c, e_c, ao_c, tr_c))
+                    self._c_quads[0] = q_c.ctypes.data
+                    self._c_normals[0] = n_c.ctypes.data
+                    self._c_colors[0] = c_c.ctypes.data
+                    self._c_uvs[0] = uv_c.ctypes.data if uv_c is not None else 0
+                    self._c_tids[0] = t_c.ctypes.data
+                    self._c_alphas[0] = a_c.ctypes.data
+                    self._c_emissive[0] = e_c.ctypes.data
+                    self._c_ao[0] = ao_c.ctypes.data
+                    self._c_is_tr[0] = tr_c.ctypes.data
+                    self._c_counts[0] = len(q_c)
+
+        light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb = self._extract_light_params()
+        n_dyn_lights, dyn_buf = self._pack_dynamic_lights(cam_pos, dynamic_lights)
+
+        mesh_polys, straddle_tr, line_entries, scene_faces = self._prepare_scene_and_overlays(
+            scene,
+            block_overlays,
+            cam_pos,
+            view_mat,
+            near_z,
+            far_z,
+            half_w,
+            half_h,
+            proj_scale,
+            rw,
+            rh,
+            n_dyn_lights,
+            dyn_buf,
+            atlas=atlas,
+            painter_mode=False,
+        )
+        total_faces += scene_faces
 
         # 2. Lock SDL pixel memory directly and execute C99 native passes!
         atlas.ensure_packed()
@@ -733,11 +992,9 @@ class Renderer3D:
         fb_arr = np.frombuffer(surf_buf, dtype=np.uint8)
         fb_ptr = fb_arr.ctypes.data
         try:
-            if mesh_tr_polys:
-                straddle_tr.extend(mesh_tr_polys)
-            has_scene_draw = bool(mesh_polys or straddle_tr)
+            has_scene_draw = bool(mesh_polys or straddle_tr or line_entries)
 
-            # Pass 1: Visible Voxel Chunks (opaque pass only if Scene3D/decals are present, so opaque meshes precede translucent voxels)
+            # Pass 1: Visible Voxel Chunks (opaque pass only if Scene3D/decals are present)
             if n_chunks > 0:
                 render_chunks_fn = (
                     NATIVE_LIB.pf3d_render_voxel_chunks_opaque
@@ -765,6 +1022,7 @@ class Renderer3D:
                     int(light_type),
                     lx, ly, lz,
                     l_ambient, l_diffuse, l_atten,
+                    l_cr, l_cg, l_cb,
                     1 if fog_enabled else 0, float(fog_near), float(fog_inv_span),
                     fog_r, fog_g, fog_b,
                     a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
@@ -779,13 +1037,13 @@ class Renderer3D:
             # Pass 2: Scene3D Opaque Meshes (Dropped items, entities, custom 3D models)
             if mesh_polys:
                 mesh_polys.sort(key=lambda e: e[0])
-                for _, px_a, py_a, iz_a, u_a, v_a, nv, tid, sh, ff, sr, sg, sb, alp in mesh_polys:
+                for _, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in mesh_polys:
                     NATIVE_LIB.pf3d_rasterize_polygon(
                         fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
                         px_a.ctypes.data, py_a.ctypes.data, iz_a.ctypes.data,
                         u_a.ctypes.data if u_a is not None else 0,
                         v_a.ctypes.data if v_a is not None else 0,
-                        nv, tid, sh, ff,
+                        len(px_a), tid, sh_r, sh_g, sh_b, ff,
                         fog_r, fog_g, fog_b, sr, sg, sb, alp,
                         a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
                     )
@@ -795,7 +1053,7 @@ class Renderer3D:
                 tr_cursor = 0
                 if straddle_tr:
                     straddle_tr.sort(key=lambda e: e[0], reverse=True)
-                    for d_val, px_a, py_a, iz_a, u_a, v_a, nv, tid, sh, ff, sr, sg, sb, alp in straddle_tr:
+                    for d_val, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in straddle_tr:
                         tr_cursor = int(
                             NATIVE_LIB.pf3d_render_voxel_translucent_range(
                                 fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
@@ -808,7 +1066,7 @@ class Renderer3D:
                             px_a.ctypes.data, py_a.ctypes.data, iz_a.ctypes.data,
                             u_a.ctypes.data if u_a is not None else 0,
                             v_a.ctypes.data if v_a is not None else 0,
-                            nv, tid, sh, ff,
+                            len(px_a), tid, sh_r, sh_g, sh_b, ff,
                             fog_r, fog_g, fog_b, sr, sg, sb, alp,
                             a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
                         )
@@ -819,15 +1077,26 @@ class Renderer3D:
                 )
             elif straddle_tr:
                 straddle_tr.sort(key=lambda e: e[0], reverse=True)
-                for _, px_a, py_a, iz_a, u_a, v_a, nv, tid, sh, ff, sr, sg, sb, alp in straddle_tr:
+                for _, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in straddle_tr:
                     NATIVE_LIB.pf3d_rasterize_polygon(
                         fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
                         px_a.ctypes.data, py_a.ctypes.data, iz_a.ctypes.data,
                         u_a.ctypes.data if u_a is not None else 0,
                         v_a.ctypes.data if v_a is not None else 0,
-                        nv, tid, sh, ff,
+                        len(px_a), tid, sh_r, sh_g, sh_b, ff,
                         fog_r, fog_g, fog_b, sr, sg, sb, alp,
                         a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
+                    )
+
+            # Pass 4: Z-tested mesh wireframes & outline edges
+            if line_entries:
+                for x0, y0, iz0, x1, y1, iz1, er, eg, eb in line_entries:
+                    NATIVE_LIB.pf3d_draw_line_z(
+                        fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                        float(x0), float(y0), float(iz0),
+                        float(x1), float(y1), float(iz1),
+                        int(er), int(eg), int(eb),
+                        0.004, 1e-4,
                     )
         finally:
             del fb_arr
@@ -944,7 +1213,7 @@ class Renderer3D:
                         min_z = min_z[keep_sub]
 
                         depths = np.linalg.norm(q_cam.mean(axis=1), axis=1)
-                        intensities = self.light.compute_intensities(n_vis, cent_vis)
+                        rgb_int = self.light.compute_rgb_intensities(n_vis, cent_vis).copy()
                         n_dyn_np, dyn_buf_np = self._pack_dynamic_lights(cam_pos, dynamic_lights)
                         if n_dyn_np > 0:
                             q_min = np.min(quads_w[orig_indices], axis=1)
@@ -962,7 +1231,8 @@ class Renderer3D:
                                     att = 1.0 / (1.0 + float(dyn_buf_np[li, 5]) * d2_a)
                                     inv_d = 1.0 / (np.sqrt(d2_a) + 1e-4)
                                     nd = np.maximum(0.0, np.einsum("ij,ij->i", n_vis[active], dv[active]) * inv_d)
-                                    intensities[active] += float(dyn_buf_np[li, 3]) * fall * att * (0.45 + 0.55 * nd)
+                                    b_arr = float(dyn_buf_np[li, 3]) * fall * att * (0.45 + 0.55 * nd)
+                                    rgb_int[active] += b_arr[:, None] * dyn_buf_np[li, 6:9][None, :]
                         face_bias = np.where(
                             n_vis[:, 1] > 0.5,
                             1.06,
@@ -972,13 +1242,13 @@ class Renderer3D:
                                 np.where(np.abs(n_vis[:, 0]) > 0.5, 0.84, 0.94),
                             ),
                         ).astype(np.float32)
-                        shades = np.clip(intensities * face_bias * ao_vis + em_vis, 0.15, 1.45)
+                        shades_rgb = np.clip(rgb_int * face_bias[:, None] * ao_vis[:, None] + em_vis[:, None], 0.15, 1.45)
                         fog_factors = (
                             np.clip((depths - fog_near) / fog_span, 0.0, 1.0)
                             if fog_enabled
                             else np.zeros_like(depths)
                         )
-                        lit_colors = c_vis * shades[:, None]
+                        lit_colors = c_vis * shades_rgb
                         final_colors = self.fog.apply_to_colors(lit_colors, depths).astype(np.int32)
 
                         all_in_front = min_z >= near_z
@@ -1016,9 +1286,10 @@ class Renderer3D:
                                     int(final_colors[local_i, 1]),
                                     int(final_colors[local_i, 2]),
                                 )
+                                sh_t = (float(shades_rgb[local_i, 0]), float(shades_rgb[local_i, 1]), float(shades_rgb[local_i, 2]))
                                 item = (
                                     d_val, pts_invz, uv_list if tex is not None else None,
-                                    tex, rgb, float(shades[local_i]), float(fog_factors[local_i]), alp, tex is not None, uvs_pair,
+                                    tex, rgb, sh_t, float(fog_factors[local_i]), alp, tex is not None, uvs_pair,
                                 )
                                 if alp < 255 or (tex is not None and tex.has_cutout):
                                     translucent_items.append(item)
@@ -1049,9 +1320,10 @@ class Renderer3D:
                                 int(final_colors[local_i, 1]),
                                 int(final_colors[local_i, 2]),
                             )
+                            sh_t = (float(shades_rgb[local_i, 0]), float(shades_rgb[local_i, 1]), float(shades_rgb[local_i, 2]))
                             item = (
                                 d_val, pts_invz, uv_l, tex, rgb,
-                                float(shades[local_i]), float(fog_factors[local_i]), alp, False, (1.0, 1.0),
+                                sh_t, float(fog_factors[local_i]), alp, False, (1.0, 1.0),
                             )
                             if alp < 255 or (tex is not None and tex.has_cutout):
                                 translucent_items.append(item)
@@ -1059,99 +1331,31 @@ class Renderer3D:
                                 opaque_items.append(item)
 
         n_dyn_lights, dyn_buf = self._pack_dynamic_lights(cam_pos, dynamic_lights)
-        if scene is not None and scene.meshes:
-            for mesh in scene.meshes:
-                if not mesh.visible or len(mesh.faces) == 0:
-                    continue
-                verts_w = mesh.get_world_vertices()
-                verts_c = (verts_w - cam_pos[None, :]) @ view_mat
-                mesh_alp = int(getattr(mesh, "alpha", 255))
-                face_textures = getattr(mesh, "face_textures", None)
-                face_uvs = getattr(mesh, "face_uvs", None)
-
-                for f_idx, face in enumerate(mesh.faces):
-                    poly_w = verts_w[list(face)]
-                    center_w = poly_w.mean(axis=0)
-                    normal_w = compute_face_normals(poly_w[0], poly_w[1], poly_w[2])
-                    if mesh.backface_culling and not mesh.wireframe:
-                        if float(np.dot(normal_w, center_w - cam_pos)) >= 0.0:
-                            continue
-
-                    poly_c = verts_c[list(face)]
-                    z_c = poly_c[:, 2]
-                    if float(np.max(z_c)) < near_z or float(np.min(z_c)) > far_z:
-                        continue
-
-                    f_tex = face_textures[f_idx] if face_textures is not None else None
-                    f_uv = face_uvs[f_idx] if face_uvs is not None else None
-                    if f_tex is not None and f_uv is None and len(poly_c) == 4:
-                        f_uv = CANONICAL_QUAD_UV
-
-                    if float(np.min(z_c)) < near_z:
-                        if f_tex is not None and f_uv is not None:
-                            poly_c, f_uv = clip_textured_polygon_near_plane(poly_c, f_uv, near_z)
-                        else:
-                            poly_c = clip_polygon_near_plane(poly_c, near_z)
-                        if len(poly_c) < 3:
-                            continue
-
-                    d_val = float(np.linalg.norm(poly_c.mean(axis=0)))
-                    pts_invz = self._project_point_list_invz(poly_c, proj_scale, half_w, half_h, near_z)
-                    xs = [p[0] for p in pts_invz]
-                    ys = [p[1] for p in pts_invz]
-                    if max(xs) < 0.0 or min(xs) >= rw or max(ys) < 0.0 or min(ys) >= rh:
-                        continue
-
-                    base_rgb = mesh.face_colors[f_idx]
-                    intensity = float(self.light.compute_intensities(normal_w, center_w)[0])
-                    if n_dyn_lights > 0:
-                        intensity = min(1.45, intensity + self._sample_dynamic_lights_single(center_w, normal_w, n_dyn_lights, dyn_buf))
-                    fog_f_m = min(1.0, max(0.0, (d_val - fog_near) / fog_span)) if fog_enabled else 0.0
-                    shaded = self.fog.apply_to_colors(base_rgb * intensity, np.array([d_val], dtype=np.float32))
-                    rgb_tuple = (int(shaded[0]), int(shaded[1]), int(shaded[2]))
-                    if f_tex is not None and f_uv is not None:
-                        uv_l = [(float(u[0]), float(u[1])) for u in f_uv]
-                        item_m = (d_val, pts_invz, uv_l, f_tex, rgb_tuple, max(0.25, min(1.25, intensity * 1.05)), fog_f_m, mesh_alp, False, (1.0, 1.0))
-                        if mesh_alp < 255 or f_tex.has_cutout:
-                            translucent_items.append(item_m)
-                        else:
-                            opaque_items.append(item_m)
-                    else:
-                        item_m = (d_val, pts_invz, None, None, rgb_tuple, 1.0, 0.0, mesh_alp, False, (1.0, 1.0))
-                        if mesh_alp < 255:
-                            translucent_items.append(item_m)
-                        else:
-                            opaque_items.append(item_m)
-
-        if block_overlays:
-            pad = 0.008
-            for (bx, by, bz), ov_tex in block_overlays.items():
-                if ov_tex is None:
-                    continue
-                base_off = np.array([float(bx), float(by), float(bz)], dtype=np.float32)
-                for (nx, ny, nz), unit_quad in _VOXEL_FACES:
-                    n_vec = np.array([float(nx), float(ny), float(nz)], dtype=np.float32)
-                    q_w = unit_quad + base_off[None, :] + n_vec[None, :] * pad
-                    cent_w = q_w.mean(axis=0)
-                    if float(np.dot(n_vec, cent_w - cam_pos)) >= -1e-5:
-                        continue
-                    q_c = (q_w - cam_pos[None, :]) @ view_mat
-                    z_c = q_c[:, 2]
-                    if float(np.max(z_c)) < near_z or float(np.min(z_c)) > far_z:
-                        continue
-                    ov_uv = CANONICAL_QUAD_UV
-                    if float(np.min(z_c)) < near_z:
-                        q_c, ov_uv = clip_textured_polygon_near_plane(q_c, ov_uv, near_z)
-                        if len(q_c) < 3:
-                            continue
-                    d_val = float(np.linalg.norm(q_c.mean(axis=0)))
-                    pts_invz = self._project_point_list_invz(q_c, proj_scale, half_w, half_h, near_z)
-                    xs = [p[0] for p in pts_invz]
-                    ys = [p[1] for p in pts_invz]
-                    if max(xs) < 0.0 or min(xs) >= rw or max(ys) < 0.0 or min(ys) >= rh:
-                        continue
-                    uv_l = [(float(u[0]), float(u[1])) for u in ov_uv]
-                    translucent_items.append((d_val, pts_invz, uv_l, ov_tex, (255, 255, 255), 1.0, 0.0, 255, False, (1.0, 1.0)))
+        sc_op, sc_tr, line_entries, scene_faces = self._prepare_scene_and_overlays(
+            scene,
+            block_overlays,
+            cam_pos,
+            view_mat,
+            near_z,
+            far_z,
+            half_w,
+            half_h,
+            proj_scale,
+            rw,
+            rh,
+            n_dyn_lights,
+            dyn_buf,
+            atlas=None,
+            painter_mode=False,
+        )
+        for d_val, px_a, py_a, iz_a, u_a, v_a, f_tex, _, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in sc_op:
+            pts_invz = list(zip(px_a.tolist(), py_a.tolist(), iz_a.tolist()))
+            uv_l = list(zip(u_a.tolist(), v_a.tolist())) if (f_tex is not None and u_a is not None and v_a is not None) else None
+            opaque_items.append((d_val, pts_invz, uv_l, f_tex, (sr, sg, sb), (sh_r, sh_g, sh_b), ff, alp, False, (1.0, 1.0)))
+        for d_val, px_a, py_a, iz_a, u_a, v_a, f_tex, _, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in sc_tr:
+            pts_invz = list(zip(px_a.tolist(), py_a.tolist(), iz_a.tolist()))
+            uv_l = list(zip(u_a.tolist(), v_a.tolist())) if (f_tex is not None and u_a is not None and v_a is not None) else None
+            translucent_items.append((d_val, pts_invz, uv_l, f_tex, (sr, sg, sb), (sh_r, sh_g, sh_b), ff, alp, False, (1.0, 1.0)))
 
         draw_poly = rast.draw_planar_polygon
         opaque_items.sort(key=lambda it: it[0])
@@ -1168,12 +1372,19 @@ class Renderer3D:
                 shade=shade, fog_factor=fog_f, fog_color=fog_color, alpha=alp, canonical_uv=is_canon, uv_scale=uvs_pair,
             )
 
+        if line_entries:
+            draw_line_z = rast.draw_line_z
+            for x0, y0, iz0, x1, y1, iz1, er, eg, eb in line_entries:
+                draw_line_z((x0, y0, iz0), (x1, y1, iz1), (er, eg, eb))
+
         rast.blit_to_screen(screen)
 
         if highlight_hit is not None:
             self.draw_voxel_highlight(screen, camera, highlight_hit.block_pos)
 
-        self.last_rendered_faces = len(opaque_items) + len(translucent_items)
+        self.last_rendered_faces = len(opaque_items) + len(translucent_items) + (
+            scene_faces - len(sc_op) - len(sc_tr)
+        )
         return self.last_rendered_faces
 
     def _render_scene_solid_painter(
@@ -1183,6 +1394,7 @@ class Renderer3D:
         scene: Scene3D | None = None,
         voxel_world: VoxelWorld | ChunkedVoxelWorld | None = None,
         highlight_hit: VoxelHit | None = None,
+        dynamic_lights: list[PointLight] | None = None,
     ) -> int:
         scr_w, scr_h = screen.get_size()
         self.width, self.height = scr_w, scr_h
@@ -1197,6 +1409,7 @@ class Renderer3D:
         far_z = camera.far
 
         render_queue: list[tuple[float, list[tuple[int, int]], tuple[int, int, int], tuple[int, int, int] | None, bool]] = []
+        n_dyn_lights, dyn_buf = self._pack_dynamic_lights(cam_pos, dynamic_lights)
 
         if voxel_world is not None:
             data = self._fetch_voxel_data(
@@ -1235,7 +1448,25 @@ class Renderer3D:
                         cam_centers = q_cam.mean(axis=1)
                         depths = np.linalg.norm(cam_centers, axis=1)
 
-                        intensities = self.light.compute_intensities(n_vis, cent_vis)
+                        rgb_int = self.light.compute_rgb_intensities(n_vis, cent_vis).copy()
+                        if n_dyn_lights > 0:
+                            q_min = np.min(q_vis[depth_mask], axis=1)
+                            q_max = np.max(q_vis[depth_mask], axis=1)
+                            for li in range(n_dyn_lights):
+                                lp = dyn_buf[li, :3]
+                                samp = 0.5 * (cent_vis + np.clip(lp[None, :], q_min, q_max))
+                                dv = lp[None, :] - samp
+                                d2 = np.einsum("ij,ij->i", dv, dv)
+                                r2 = float(dyn_buf[li, 4])
+                                active = d2 < r2
+                                if np.any(active):
+                                    d2_a = d2[active]
+                                    fall = 1.0 - d2_a / r2
+                                    att = 1.0 / (1.0 + float(dyn_buf[li, 5]) * d2_a)
+                                    inv_d = 1.0 / (np.sqrt(d2_a) + 1e-4)
+                                    nd = np.maximum(0.0, np.einsum("ij,ij->i", n_vis[active], dv[active]) * inv_d)
+                                    b_arr = float(dyn_buf[li, 3]) * fall * att * (0.45 + 0.55 * nd)
+                                    rgb_int[active] += b_arr[:, None] * dyn_buf[li, 6:9][None, :]
                         face_bias = np.where(
                             n_vis[:, 1] > 0.5,
                             1.06,
@@ -1245,7 +1476,7 @@ class Renderer3D:
                                 np.where(np.abs(n_vis[:, 0]) > 0.5, 0.84, 0.94),
                             ),
                         ).astype(np.float32)
-                        lit_colors = c_vis * (intensities * face_bias)[:, None]
+                        lit_colors = c_vis * (rgb_int * face_bias[:, None])
                         final_colors = self.fog.apply_to_colors(lit_colors, depths).astype(np.int32)
 
                         all_in_front = min_z >= near_z
@@ -1295,46 +1526,29 @@ class Renderer3D:
                                     )
                                     render_queue.append((float(depths[idx]), pts, rgb, self.voxel_outline_color, False))
 
-        if scene is not None and scene.meshes:
-            for mesh in scene.meshes:
-                if not mesh.visible or len(mesh.faces) == 0:
-                    continue
-                verts_w = mesh.get_world_vertices()
-                verts_c = (verts_w - cam_pos[None, :]) @ view_mat
-
-                for f_idx, face in enumerate(mesh.faces):
-                    poly_w = verts_w[list(face)]
-                    center_w = poly_w.mean(axis=0)
-                    normal_w = compute_face_normals(poly_w[0], poly_w[1], poly_w[2])
-
-                    if mesh.backface_culling and not mesh.wireframe:
-                        if float(np.dot(normal_w, center_w - cam_pos)) >= 0.0:
-                            continue
-
-                    poly_c = verts_c[list(face)]
-                    z_c = poly_c[:, 2]
-                    if float(np.max(z_c)) < near_z or float(np.min(z_c)) > far_z:
-                        continue
-
-                    if float(np.min(z_c)) < near_z:
-                        poly_c = clip_polygon_near_plane(poly_c, near_z)
-                        if len(poly_c) < 3:
-                            continue
-
-                    depth = float(np.linalg.norm(poly_c.mean(axis=0)))
-                    pts = self._project_point_list(poly_c, proj_scale, half_w, half_h, near_z)
-                    xs = [p[0] for p in pts]
-                    ys = [p[1] for p in pts]
-                    if max(xs) < 0 or min(xs) >= scr_w or max(ys) < 0 or min(ys) >= scr_h:
-                        continue
-
-                    base_rgb = mesh.face_colors[f_idx]
-                    intensity = float(self.light.compute_intensities(normal_w, center_w)[0])
-                    lit_rgb = base_rgb * intensity
-                    shaded = self.fog.apply_to_colors(lit_rgb, np.array([depth], dtype=np.float32))
-                    rgb_tuple = (int(shaded[0]), int(shaded[1]), int(shaded[2]))
-
-                    render_queue.append((depth, pts, rgb_tuple, mesh.outline_color, mesh.wireframe))
+        sc_op, _, _, _ = self._prepare_scene_and_overlays(
+            scene,
+            None,
+            cam_pos,
+            view_mat,
+            near_z,
+            far_z,
+            half_w,
+            half_h,
+            proj_scale,
+            scr_w,
+            scr_h,
+            n_dyn_lights,
+            dyn_buf,
+            atlas=None,
+            painter_mode=True,
+        )
+        for d_val, px_a, py_a, _, _, _, _, _, _, _, _, _, sr, sg, sb, _, outline_c, is_wire in sc_op:
+            pts = [
+                (int(round(px)), int(round(py)))
+                for px, py in zip(px_a.tolist(), py_a.tolist())
+            ]
+            render_queue.append((d_val, pts, (sr, sg, sb), outline_c, is_wire))
 
         render_queue.sort(key=lambda item: item[0], reverse=True)
 

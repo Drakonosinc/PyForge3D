@@ -49,4 +49,4 @@ Documentation = "https://deepwiki.com/Drakonosinc/PyForge3D"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pyforge3d = ["renderer/_native_rasterizer.c", "renderer/_pyforge3d_native.*"]
+pyforge3d = ["renderer/_native_rasterizer.c"]

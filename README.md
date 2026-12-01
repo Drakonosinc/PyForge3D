@@ -8,7 +8,7 @@
 
 **PyForge3D** (`pyforge3d`) is a 100% game-agnostic, zero-OpenGL **3D Software Renderer, Multi-Threaded C99 Textured Z-Buffer Engine, Infinite Chunked Voxel Engine with Native 2D Greedy Meshing, Procedural Perlin Noise Library, Atmospheric Sky Dome, 3D DDA Raycaster, and 3D AABB Physics engine** built on top of `pygame` / `pygame-ce` and `numpy`.
 
-It features a **Dual-Backend Multi-Threaded Scanline Z-Buffer Pipeline** (a zero-dependency ISO C99 native engine loaded via `ctypes` with a persistent Win32/POSIX band thread pool, zero-copy chunk pointer dispatch, span-level early-Z rejection, and single-call C99 greedy chunk meshing — plus a 100% portable pure-NumPy fallback with pixel parity), delivering **145+ FPS** even at 12-chunk (`96m` radius, 480+ chunks) Native resolutions with perspective-correct tiled textures, translucent Water/Glass blending, and Ambient Occlusion.
+It features a **Dual-Backend Multi-Threaded Scanline Z-Buffer Pipeline** (a zero-dependency ISO C99 native engine loaded via `ctypes` with a persistent Win32/POSIX band thread pool, zero-copy chunk pointer dispatch, span-level early-Z rejection, and single-call C99 greedy chunk meshing — plus a 100% portable pure-NumPy fallback with pixel parity), delivering **145+ FPS** even at 12-chunk (`96m` radius, 480+ chunks) Native resolutions with perspective-correct tiled textures, translucent Water/Glass blending, and Ambient Occlusion (reproducible via [`benchmarks/bench_pyforge3d.py`](benchmarks/bench_pyforge3d.py)).
 
 ---
 
@@ -101,6 +101,7 @@ while running:
             running = False
         controller.handle_event(event)
 
+    controller.update(dt)
     sky.update(dt)
     sky.sync_lighting(renderer.light, renderer.fog)
     world.update_chunks_around(camera.x, camera.z, load_radius=5, unload_radius=7, max_new_per_call=2)

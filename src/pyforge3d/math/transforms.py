@@ -81,7 +81,13 @@ class Matrix4:
     """Vectorized 3D rotation, translation, scale, and view matrix builders for row-vector multiplication (V @ M)."""
 
     @staticmethod
-    def identity() -> np.ndarray:
+    def identity(size: int = 3) -> np.ndarray:
+        """Return an identity matrix (3x3 by default to match rotation_x/y/z)."""
+        return np.eye(int(size), dtype=np.float32)
+
+    @staticmethod
+    def identity_4x4() -> np.ndarray:
+        """Return a 4x4 homogeneous identity matrix."""
         return np.eye(4, dtype=np.float32)
 
     @staticmethod

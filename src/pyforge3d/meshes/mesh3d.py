@@ -438,7 +438,12 @@ class Primitives:
                 i1 = i * n_sectors + next_j
                 i2 = (i + 1) * n_sectors + next_j
                 i3 = (i + 1) * n_sectors + j
-                faces.append((i0, i1, i2, i3))
+                if i == 0:
+                    faces.append((i0, i2, i3))
+                elif i == n_rings - 1:
+                    faces.append((i0, i1, i2))
+                else:
+                    faces.append((i0, i1, i2, i3))
 
         return Mesh3D(vertices=vertices, faces=faces, face_colors=color, position=position)
 

@@ -28,6 +28,11 @@ class DirectionalLight:
         dots = np.maximum(0.0, n @ self.to_light_dir)
         return np.minimum(1.15, self.ambient + self.diffuse * dots)
 
+    def compute_rgb_intensities(self, normals: np.ndarray, centers: np.ndarray | None = None) -> np.ndarray:
+        """Compute (N, 3) RGB shading multipliers for an (N, 3) array of unit normals."""
+        scalar = self.compute_intensities(normals, centers)
+        return np.repeat(scalar[:, None], 3, axis=1)
+
 
 class PointLight:
     """Omnidirectional 3D point light with distance attenuation and optional finite influence radius."""
@@ -60,6 +65,23 @@ class PointLight:
         dots = np.maximum(0.0, np.einsum("ij,ij->i", n, dirs))
         atten = 1.0 / (1.0 + self.attenuation * (dists ** 2))
         return np.minimum(1.2, self.ambient + self.intensity * dots * atten)
+
+    def compute_rgb_intensities(self, normals: np.ndarray, centers: np.ndarray) -> np.ndarray:
+        """Compute (N, 3) tinted RGB shading multipliers incorporating `self.color`."""
+        n = np.asarray(normals, dtype=np.float32)
+        c = np.asarray(centers, dtype=np.float32)
+        if n.ndim == 1:
+            n = n.reshape(1, 3)
+            c = c.reshape(1, 3)
+        to_light = self.position - c
+        dists = np.linalg.norm(to_light, axis=1)
+        dirs = to_light / np.maximum(dists[:, None], 1e-6)
+        dots = np.maximum(0.0, np.einsum("ij,ij->i", n, dirs))
+        atten = 1.0 / (1.0 + self.attenuation * (dists ** 2))
+        diff = (self.intensity * dots * atten)[:, None] * (
+            np.array(self.color, dtype=np.float32)[None, :] * (1.0 / 255.0)
+        )
+        return np.minimum(1.2, self.ambient + diff).astype(np.float32)
 
 
 class Fog3D:

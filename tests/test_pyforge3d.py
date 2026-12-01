@@ -836,6 +836,163 @@ class TestPyForge3D(unittest.TestCase):
         world.generate_chunk(0, 0)
         self.assertFalse(world.has_block(8, 3, 2))
 
+    def test_23_sphere_top_pole_normals_and_no_hole(self) -> None:
+        sph = Primitives.sphere(radius=1.0, rings=8, sectors=12, color=(50, 210, 120), position=(0.0, 0.0, 0.0))
+        vw = sph.get_world_vertices()
+        center = vw.mean(axis=0)
+        for face in sph.faces:
+            fv = vw[list(face)]
+            n = compute_face_normals(fv[0], fv[1], fv[2])
+            self.assertGreater(float(np.dot(n, fv.mean(axis=0) - center)), 0.0)
+
+        scene = Scene3D()
+        scene.add_mesh(sph)
+        cam_top = Camera3D(position=(0.0, 3.0, 0.01), fov=70.0)
+        cam_top.look_at((0.0, 1.0, 0.0))
+
+        for textured, use_native in ((True, True), (True, False), (False, False)):
+            surf = pygame.Surface((160, 160), depth=32)
+            surf.fill((0, 0, 0))
+            r = Renderer3D(160, 160, textured=textured, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            r.render_scene(surf, cam_top, scene=scene)
+            px = pygame.surfarray.array3d(surf)[80, 80]
+            self.assertGreater(int(px[1]), 60)
+
+    def test_24_animated_texture_updates_in_numpy_same_renderer(self) -> None:
+        tex = Texture2D(np.full((16, 16, 3), (30, 220, 40), dtype=np.uint8))
+        mat = VoxelMaterial(top_texture=tex, side_texture=tex, bottom_texture=tex, name="AnimBlock")
+        world = ChunkedVoxelWorld(chunk_size=8)
+        for x in range(-1, 2):
+            for z in range(2, 5):
+                world.set_block_raw(x, 0, z, mat)
+        world.atlas.register(tex)
+        world.atlas.ensure_packed()
+
+        cam = Camera3D(position=(0.5, 2.5, 0.0), fov=70.0)
+        cam.look_at((0.5, 1.0, 3.5))
+        r = Renderer3D(160, 160, textured=True, render_scale=1.0, use_native=False)
+        r.fog.enabled = False
+
+        s1 = pygame.Surface((160, 160), depth=32)
+        r.render_scene(s1, cam, voxel_world=world)
+        px1 = pygame.surfarray.array3d(s1)[80, 80]
+        self.assertGreater(int(px1[1]), int(px1[0]) + 40)
+
+        self.assertTrue(world.atlas.update_texture(tex, np.full((16, 16, 3), (235, 30, 30), dtype=np.uint8)))
+
+        s2 = pygame.Surface((160, 160), depth=32)
+        r.render_scene(s2, cam, voxel_world=world)
+        px2 = pygame.surfarray.array3d(s2)[80, 80]
+        self.assertGreater(int(px2[0]), int(px2[1]) + 40)
+
+    def test_25_wireframe_outline_and_colored_point_lights(self) -> None:
+        # 1. Wireframe + outline_color render visible lines in C99, NumPy, and Painter
+        wire_cube = Primitives.cube(size=1.8, color=(40, 40, 220), position=(0.0, 0.0, 4.0), outline_color=(255, 240, 20))
+        wire_cube.wireframe = True
+        solid_cube = Primitives.cube(size=1.2, color=(30, 160, 40), position=(1.4, 0.0, 4.0), outline_color=(255, 40, 220))
+        scene = Scene3D()
+        scene.add_mesh(wire_cube, solid_cube)
+        cam = Camera3D(position=(0.0, 0.0, 0.0), yaw=0.0, pitch=0.0, fov=70.0)
+
+        for textured, use_native in ((True, True), (True, False), (False, False)):
+            surf = pygame.Surface((200, 160), depth=32)
+            surf.fill((0, 0, 0))
+            r = Renderer3D(200, 160, textured=textured, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            faces = r.render_scene(surf, cam, scene=scene)
+            self.assertGreater(faces, 0)
+            arr = pygame.surfarray.array3d(surf)
+            # Yellow wireframe pixels (high R & G, low B) and magenta outline pixels (high R & B, low G)
+            self.assertTrue(np.any((arr[:, :, 0] > 200) & (arr[:, :, 1] > 180) & (arr[:, :, 2] < 80)))
+            self.assertTrue(np.any((arr[:, :, 0] > 200) & (arr[:, :, 1] < 80) & (arr[:, :, 2] > 180)))
+
+        # 2. PointLight.color tints both primary light and dynamic_lights across backends
+        white_tex = Texture2D(np.full((8, 8, 3), (180, 180, 180), dtype=np.uint8))
+        mat = VoxelMaterial(top_texture=white_tex, side_texture=white_tex, bottom_texture=white_tex, name="White")
+        world = ChunkedVoxelWorld(chunk_size=8)
+        for x in range(-1, 2):
+            for z in range(2, 5):
+                world.set_block_raw(x, 0, z, mat)
+        red_pt = PointLight(position=(0.5, 3.0, 3.0), ambient=0.1, intensity=1.5, attenuation=0.02, radius=12.0, color=(255, 20, 20))
+        cam_p = Camera3D(position=(0.5, 2.5, 0.0), fov=70.0)
+        cam_p.look_at((0.5, 1.0, 3.5))
+        for textured, use_native in ((True, True), (True, False), (False, False)):
+            surf = pygame.Surface((160, 160), depth=32)
+            r = Renderer3D(160, 160, light=red_pt, textured=textured, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            r.render_scene(surf, cam_p, voxel_world=world)
+            px = pygame.surfarray.array3d(surf)[80, 80]
+            self.assertGreater(int(px[0]), int(px[2]) + 40)
+
+        # Colored dynamic light over dark directional light
+        dark_dir = DirectionalLight(direction=(0.0, -1.0, 0.0), ambient=0.15, diffuse=0.05)
+        green_dyn = PointLight(position=(0.5, 2.2, 3.0), intensity=1.4, attenuation=0.05, radius=10.0, color=(20, 255, 20))
+        for use_native in (True, False):
+            surf = pygame.Surface((160, 160), depth=32)
+            r = Renderer3D(160, 160, light=dark_dir, textured=True, render_scale=1.0, use_native=use_native)
+            r.fog.enabled = False
+            r.render_scene(surf, cam_p, voxel_world=world, dynamic_lights=[green_dyn])
+            px = pygame.surfarray.array3d(surf)[80, 80]
+            self.assertGreater(int(px[1]), int(px[0]) + 30)
+
+    def test_26_physics_flush_landing_and_no_tunneling(self) -> None:
+        world = VoxelWorld()
+        world.generate_flat_terrain(width=6, depth=6, y_level=0)
+
+        # Flush landing and persistent on_ground on consecutive frames
+        body = VoxelPhysicsBody(position=(2.5, 2.2, 2.5), height=1.6)
+        for _ in range(45):
+            body.step(world, dt=1.0 / 60.0)
+        self.assertTrue(body.on_ground)
+        self.assertAlmostEqual(body.aabb.min_y, 1.0, delta=1e-4)
+        body.step(world, dt=1.0 / 60.0)
+        self.assertTrue(body.on_ground)
+        self.assertAlmostEqual(body.aabb.min_y, 1.0, delta=1e-4)
+
+        # Fast drop with large dt=0.1 must NOT tunnel through 1-block-thick floor at y=0
+        fast_body = VoxelPhysicsBody(position=(2.5, 3.0, 2.5), height=1.6, max_fall_speed=50.0)
+        fast_body.vy = -45.0
+        fast_body.step(world, dt=0.1)
+        self.assertTrue(fast_body.on_ground)
+        self.assertAlmostEqual(fast_body.aabb.min_y, 1.0, delta=1e-4)
+
+    def test_27_matrix4_identity_and_negative_float_coords(self) -> None:
+        m3 = Matrix4.identity() @ Matrix4.rotation_y(0.5)
+        self.assertEqual(m3.shape, (3, 3))
+        self.assertEqual(Matrix4.identity_4x4().shape, (4, 4))
+
+        vw = VoxelWorld()
+        vw.set_block(-1, 0, -1, color=(200, 100, 50))
+        self.assertIsNotNone(vw.get_block(-0.3, 0.2, -0.7))  # type: ignore[arg-type]
+        self.assertTrue(vw.has_block(-0.3, 0.2, -0.7))  # type: ignore[arg-type]
+
+        cw = ChunkedVoxelWorld(chunk_size=8)
+        cw.set_block(-1, 0, -1, color=(200, 100, 50))
+        self.assertIsNotNone(cw.get_block(-0.3, 0.2, -0.7))  # type: ignore[arg-type]
+        self.assertTrue(cw.has_block(-0.3, 0.2, -0.7))  # type: ignore[arg-type]
+
+    def test_28_default_textured_mode_renders_translucent_water(self) -> None:
+        r_default = Renderer3D(160, 160, render_scale=1.0)
+        self.assertTrue(r_default.textured)
+        r_default.fog.enabled = False
+
+        water = VoxelMaterial(top=(20, 100, 240), side=(20, 100, 240), bottom=(20, 100, 240), alpha=130, solid=False)
+        world = ChunkedVoxelWorld(chunk_size=8)
+        for x in range(-1, 2):
+            for y in range(0, 3):
+                world.set_block_raw(x, y, 3, water)
+        scene = Scene3D()
+        scene.add_mesh(Primitives.cube(size=1.8, color=(240, 30, 30), position=(0.5, 1.5, 5.5)))
+        cam = Camera3D(position=(0.5, 1.5, 0.0), yaw=0.0, pitch=0.0, fov=70.0)
+        r_default.light = DirectionalLight(direction=(0.0, -0.2, 1.0), ambient=0.65, diffuse=0.45)
+
+        surf = pygame.Surface((160, 160), depth=32)
+        r_default.render_scene(surf, cam, scene=scene, voxel_world=world)
+        px = pygame.surfarray.array3d(surf)[80, 80]
+        self.assertGreater(int(px[0]), 40)
+        self.assertGreater(int(px[2]), 60)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

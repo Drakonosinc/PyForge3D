@@ -132,14 +132,14 @@ class VoxelWorld:
         return (int(color[0]), int(color[1]), int(color[2]))
 
     def set_block(self, x: int, y: int, z: int, color: tuple[int, int, int] | VoxelMaterial = (56, 189, 248)) -> None:
-        pos = (int(x), int(y), int(z))
+        pos = (math.floor(x), math.floor(y), math.floor(z))
         mat = self._coerce_material(color)
         if self.blocks.get(pos) != mat:
             self.blocks[pos] = mat
             self._dirty = True
 
     def remove_block(self, x: int, y: int, z: int) -> bool:
-        pos = (int(x), int(y), int(z))
+        pos = (math.floor(x), math.floor(y), math.floor(z))
         if pos in self.blocks:
             del self.blocks[pos]
             self._dirty = True
@@ -147,20 +147,20 @@ class VoxelWorld:
         return False
 
     def has_block(self, x: int, y: int, z: int) -> bool:
-        return (int(x), int(y), int(z)) in self.blocks
+        return (math.floor(x), math.floor(y), math.floor(z)) in self.blocks
 
     def is_solid(self, x: int, y: int, z: int) -> bool:
-        mat = self.blocks.get((int(x), int(y), int(z)))
+        mat = self.blocks.get((math.floor(x), math.floor(y), math.floor(z)))
         if mat is None:
             return False
         return bool(mat.solid) if isinstance(mat, VoxelMaterial) else True
 
     def get_block(self, x: int, y: int, z: int) -> tuple[int, int, int] | VoxelMaterial | None:
-        return self.blocks.get((int(x), int(y), int(z)))
+        return self.blocks.get((math.floor(x), math.floor(y), math.floor(z)))
 
     def get_highest_solid_y(self, x: int, z: int) -> int | None:
         """Return the highest solid block Y index at column (x, z), or None if empty."""
-        ix, iz = int(x), int(z)
+        ix, iz = math.floor(x), math.floor(z)
         ys = [by for (bx, by, bz) in self.blocks.keys() if bx == ix and bz == iz]
         return max(ys) if ys else None
 
@@ -174,7 +174,7 @@ class VoxelWorld:
         height: int = 4,
     ) -> None:
         """Place a Minecraft-style voxel tree with trunk and layered leaf canopy."""
-        tx, ty, tz = int(x), int(base_y), int(z)
+        tx, ty, tz = math.floor(x), math.floor(base_y), math.floor(z)
         h = max(2, int(height))
         for dy in range(h):
             self.set_block(tx, ty + dy, tz, trunk_color)
