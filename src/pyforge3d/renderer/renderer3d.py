@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
+import threading
 from typing import Any
+import weakref
 import numpy as np
 import pygame
 from ..camera.camera3d import Camera3D
@@ -63,6 +66,15 @@ class Renderer3D:
         texture_lod_distance: float = 28.0,
         use_native: bool = True,
     ) -> None:
+        self._render_lock = threading.RLock()
+        self._native_ctx: int | None = None
+        self._ctx_finalizer: weakref.finalize | None = None
+        if HAS_NATIVE_RASTERIZER and NATIVE_LIB is not None and hasattr(NATIVE_LIB, "pf3d_context_create"):
+            ctx = NATIVE_LIB.pf3d_context_create()
+            if ctx:
+                self._native_ctx = int(ctx)
+                self._ctx_finalizer = weakref.finalize(self, NATIVE_LIB.pf3d_context_destroy, ctx)
+
         self.width = max(1, int(width))
         self.height = max(1, int(height))
         self.light: DirectionalLight | PointLight = light if light is not None else DirectionalLight()
@@ -92,6 +104,19 @@ class Renderer3D:
         self._c_ao: np.ndarray = np.empty((0,), dtype=np.uintp)
         self._c_is_tr: np.ndarray = np.empty((0,), dtype=np.uintp)
         self._c_counts: np.ndarray = np.empty((0,), dtype=np.int32)
+
+    def close(self) -> None:
+        """Release any native C99 rendering context held by this Renderer3D instance."""
+        if self._ctx_finalizer is not None:
+            self._ctx_finalizer()
+            self._ctx_finalizer = None
+        self._native_ctx = None
+
+    def _sync_viewport(self, screen: pygame.Surface) -> tuple[int, int]:
+        scr_w, scr_h = screen.get_size()
+        self.width = max(1, int(scr_w))
+        self.height = max(1, int(scr_h))
+        return self.width, self.height
 
     def _ensure_chunk_ptr_bufs(self, n: int) -> None:
         if self._ptr_cap >= n:
@@ -132,8 +157,10 @@ class Renderer3D:
     ) -> None:
         """Draw a dynamic 3D sky & horizon gradient that shifts smoothly with camera.pitch."""
         w, h = screen.get_size()
-        horizon_y = int(h * 0.5 + math.sin(camera.pitch) * h * 0.55)
-        horizon_y = max(-h, min(h * 2, horizon_y))
+        focal = 1.0 / math.tan(math.radians(camera.fov) * 0.5)
+        pitch_c = max(-1.52, min(1.52, camera.pitch))
+        horizon_y = int(round(h * 0.5 + math.tan(pitch_c) * focal * (h * 0.5)))
+        horizon_y = max(-4 * h, min(5 * h, horizon_y))
 
         cache_key = (w, h, horizon_y // 4, zenith_color, horizon_color, ground_color)
         if self._sky_cache_key != cache_key or self._sky_cache_surf is None:
@@ -261,12 +288,39 @@ class Renderer3D:
     ) -> int:
         """
         Render both a `VoxelWorld` / `ChunkedVoxelWorld` and a `Scene3D` of `Mesh3D` instances onto `screen`.
+        `self.width` and `self.height` automatically track `screen.get_size()`.
         Optional `block_overlays` maps `(bx, by, bz) -> Texture2D` for Z-buffered voxel decals (e.g. damage cracks).
         Optional `dynamic_lights` supplies local `PointLight` emitters (e.g. torches, lanterns, lava) in addition to `self.light`.
         """
-        if self.textured:
-            if self.native_active:
-                return self._render_scene_textured_native(
+        if not (
+            math.isfinite(camera.x)
+            and math.isfinite(camera.y)
+            and math.isfinite(camera.z)
+            and math.isfinite(camera.yaw)
+            and math.isfinite(camera.pitch)
+            and math.isfinite(camera.roll)
+            and math.isfinite(camera.fov)
+            and math.isfinite(camera.near)
+            and math.isfinite(camera.far)
+        ):
+            self.last_rendered_faces = 0
+            return 0
+
+        world_lock = getattr(voxel_world, "_lock", None) if voxel_world is not None else None
+        with self._render_lock, (world_lock if world_lock is not None else nullcontext()):
+            if self.textured:
+                if self.native_active:
+                    return self._render_scene_textured_native(
+                        screen,
+                        camera,
+                        scene=scene,
+                        voxel_world=voxel_world,
+                        highlight_hit=highlight_hit,
+                        sky_dome=sky_dome,
+                        block_overlays=block_overlays,
+                        dynamic_lights=dynamic_lights,
+                    )
+                return self._render_scene_textured_numpy(
                     screen,
                     camera,
                     scene=scene,
@@ -276,26 +330,16 @@ class Renderer3D:
                     block_overlays=block_overlays,
                     dynamic_lights=dynamic_lights,
                 )
-            return self._render_scene_textured_numpy(
+            if sky_dome is not None:
+                sky_dome.draw(screen, camera)
+            return self._render_scene_solid_painter(
                 screen,
                 camera,
                 scene=scene,
                 voxel_world=voxel_world,
                 highlight_hit=highlight_hit,
-                sky_dome=sky_dome,
-                block_overlays=block_overlays,
                 dynamic_lights=dynamic_lights,
             )
-        if sky_dome is not None:
-            sky_dome.draw(screen, camera)
-        return self._render_scene_solid_painter(
-            screen,
-            camera,
-            scene=scene,
-            voxel_world=voxel_world,
-            highlight_hit=highlight_hit,
-            dynamic_lights=dynamic_lights,
-        )
 
     def _fetch_voxel_data(
         self,
@@ -314,134 +358,6 @@ class Renderer3D:
                 cam_pos, view_mat, near_z, far_z, half_w, half_h, proj_scale, include_textures=include_textures
             )
         return voxel_world.get_culled_render_data()
-
-    def _render_scene_textured_native(
-        self,
-        screen: pygame.Surface,
-        camera: Camera3D,
-        scene: Scene3D | None = None,
-        voxel_world: VoxelWorld | ChunkedVoxelWorld | None = None,
-        highlight_hit: VoxelHit | None = None,
-        sky_dome: SkyDome3D | None = None,
-        block_overlays: dict[tuple[int, int, int], Texture2D] | None = None,
-        dynamic_lights: list[PointLight] | None = None,
-    ) -> int:
-        """
-        Zero-copy SDL + Single-Call C99 Batched Scanline Z-Buffer Pipeline.
-        Eliminates all per-face Python loops and all full-screen array3d/blit_array transposes!
-        """
-        assert NATIVE_LIB is not None
-        scr_w, scr_h = screen.get_size()
-        self.width, self.height = scr_w, scr_h
-        rast = self._get_rasterizer(scr_w, scr_h)
-        rw, rh = rast.width, rast.height
-        surf = rast.surface
-
-        # 1. Draw sky directly onto the 32-bit SDL surface (zero array3d copy!)
-        if sky_dome is not None:
-            sky_dome.draw(surf, camera)
-        else:
-            if screen.get_size() != (rw, rh):
-                pygame.transform.scale(screen, (rw, rh), surf)
-            else:
-                surf.blit(screen, (0, 0))
-
-        half_w = rw * 0.5
-        half_h = rh * 0.5
-        focal = 1.0 / math.tan(math.radians(camera.fov) * 0.5)
-        proj_scale = focal * half_h
-
-        cam_pos = camera.position
-        view_mat = np.ascontiguousarray(camera.get_view_matrix_3x3(), dtype=np.float32)
-        near_z = camera.near
-        far_z = camera.far
-        fog_enabled = self.fog.enabled
-        fog_near = self.fog.near
-        fog_span = max(1e-5, self.fog.far - self.fog.near)
-        fog_inv_span = 1.0 / fog_span
-        fog_r = float(self.fog.color[0])
-        fog_g = float(self.fog.color[1])
-        fog_b = float(self.fog.color[2])
-        lod_dist = self.texture_lod_distance
-
-        shifts = surf.get_shifts()
-        r_off = int(shifts[0]) >> 3
-        g_off = int(shifts[1]) >> 3
-        b_off = int(shifts[2]) >> 3
-        pitch = int(surf.get_pitch())
-        z_ptr = rast.z_buf.ctypes.data
-
-        atlas: TextureAtlas = self._empty_atlas
-        total_faces = 0
-        straddle_tr: list[tuple] = []
-
-        # Collect visible voxel chunks with ZERO np.concatenate & ZERO per-quad NumPy allocations!
-        n_chunks = 0
-        _keep_refs: list[Any] = []
-        if voxel_world is not None:
-            if hasattr(voxel_world, "get_visible_chunks"):
-                vis_chunks, atlas = voxel_world.get_visible_chunks(
-                    cam_pos,
-                    view_mat,
-                    near_z,
-                    far_z,
-                    half_w,
-                    half_h,
-                    proj_scale,
-                    rebuild_budget_ms=self.chunk_rebuild_budget_ms,
-                )
-                n_chunks = len(vis_chunks)
-                if n_chunks > 0:
-                    self._ensure_chunk_ptr_bufs(n_chunks)
-                    cq = self._c_quads
-                    cn = self._c_normals
-                    cc = self._c_colors
-                    cu = self._c_uvs
-                    ct = self._c_tids
-                    ca = self._c_alphas
-                    ce = self._c_emissive
-                    cao = self._c_ao
-                    ctr = self._c_is_tr
-                    cnt = self._c_counts
-                    for idx_c, ch in enumerate(vis_chunks):
-                        cq[idx_c] = ch.quads.ctypes.data
-                        cn[idx_c] = ch.normals.ctypes.data
-                        cc[idx_c] = ch.colors.ctypes.data
-                        cu[idx_c] = ch.uv_scales.ctypes.data
-                        ct[idx_c] = ch.tex_ids.ctypes.data
-                        ca[idx_c] = ch.alphas.ctypes.data
-                        ce[idx_c] = ch.emissive.ctypes.data
-                        cao[idx_c] = ch.ao.ctypes.data
-                        ctr[idx_c] = ch.is_translucent.ctypes.data
-                        cnt[idx_c] = len(ch.quads)
-            else:
-                data = voxel_world.get_culled_render_data()
-                atlas = data.get("atlas", self._empty_atlas)
-                quads_w = data["quads"]
-                if len(quads_w) > 0:
-                    self._ensure_chunk_ptr_bufs(1)
-                    n_chunks = 1
-                    q_c = np.ascontiguousarray(quads_w, dtype=np.float32)
-                    n_c = np.ascontiguousarray(data["normals"], dtype=np.float32)
-                    c_c = np.ascontiguousarray(data["colors"], dtype=np.float32)
-                    uv_raw = data.get("uv_scales")
-                    uv_c = np.ascontiguousarray(uv_raw, dtype=np.float32) if uv_raw is not None else None
-                    t_c = np.ascontiguousarray(data["tex_ids"], dtype=np.int32)
-                    a_c = np.ascontiguousarray(data["alphas"], dtype=np.uint8)
-                    e_c = np.ascontiguousarray(data["emissive"], dtype=np.float32)
-                    ao_c = np.ascontiguousarray(data["ao"], dtype=np.float32)
-                    tr_c = np.ascontiguousarray(data["is_translucent"], dtype=np.uint8)
-                    _keep_refs.extend((q_c, n_c, c_c, uv_c, t_c, a_c, e_c, ao_c, tr_c))
-                    self._c_quads[0] = q_c.ctypes.data
-                    self._c_normals[0] = n_c.ctypes.data
-                    self._c_colors[0] = c_c.ctypes.data
-                    self._c_uvs[0] = uv_c.ctypes.data if uv_c is not None else 0
-                    self._c_tids[0] = t_c.ctypes.data
-                    self._c_alphas[0] = a_c.ctypes.data
-                    self._c_emissive[0] = e_c.ctypes.data
-                    self._c_ao[0] = ao_c.ctypes.data
-                    self._c_is_tr[0] = tr_c.ctypes.data
-                    self._c_counts[0] = len(q_c)
 
     def _extract_light_params(self) -> tuple[int, float, float, float, float, float, float, float, float, float]:
         if isinstance(self.light, PointLight):
@@ -533,6 +449,8 @@ class Renderer3D:
                     continue
 
                 verts_w = mesh.get_world_vertices()
+                if not np.all(np.isfinite(verts_w)):
+                    continue
                 verts_c = (verts_w - cam_pos[None, :]) @ view_mat
                 if float(verts_c[:, 2].max()) < near_z or float(verts_c[:, 2].min()) > far_z:
                     continue
@@ -846,8 +764,7 @@ class Renderer3D:
         Eliminates all per-face Python loops and all full-screen array3d/blit_array transposes!
         """
         assert NATIVE_LIB is not None
-        scr_w, scr_h = screen.get_size()
-        self.width, self.height = scr_w, scr_h
+        scr_w, scr_h = self._sync_viewport(screen)
         rast = self._get_rasterizer(scr_w, scr_h)
         rw, rh = rast.width, rast.height
         surf = rast.surface
@@ -918,6 +835,10 @@ class Renderer3D:
                     ctr = self._c_is_tr
                     cnt = self._c_counts
                     for idx_c, ch in enumerate(vis_chunks):
+                        _keep_refs.extend((
+                            ch.quads, ch.normals, ch.colors, ch.uv_scales,
+                            ch.tex_ids, ch.alphas, ch.emissive, ch.ao, ch.is_translucent,
+                        ))
                         cq[idx_c] = ch.quads.ctypes.data
                         cn[idx_c] = ch.normals.ctypes.data
                         cc[idx_c] = ch.colors.ctypes.data
@@ -996,12 +917,23 @@ class Renderer3D:
 
             # Pass 1: Visible Voxel Chunks (opaque pass only if Scene3D/decals are present)
             if n_chunks > 0:
-                render_chunks_fn = (
-                    NATIVE_LIB.pf3d_render_voxel_chunks_opaque
-                    if has_scene_draw
-                    else NATIVE_LIB.pf3d_render_voxel_chunks
-                )
+                use_ctx = self._native_ctx is not None
+                if use_ctx:
+                    render_chunks_fn = (
+                        NATIVE_LIB.pf3d_render_voxel_chunks_opaque_ctx
+                        if has_scene_draw
+                        else NATIVE_LIB.pf3d_render_voxel_chunks_ctx
+                    )
+                    chunk_call_args = (self._native_ctx,)
+                else:
+                    render_chunks_fn = (
+                        NATIVE_LIB.pf3d_render_voxel_chunks_opaque
+                        if has_scene_draw
+                        else NATIVE_LIB.pf3d_render_voxel_chunks
+                    )
+                    chunk_call_args = ()
                 drawn_voxels = render_chunks_fn(
+                    *chunk_call_args,
                     fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
                     int(n_chunks),
                     self._c_quads.ctypes.data,
@@ -1051,11 +983,18 @@ class Renderer3D:
             # Pass 3: Translucent Voxels, Translucent Meshes & Voxel Block Overlays (interleaved far-to-near)
             if n_chunks > 0 and has_scene_draw:
                 tr_cursor = 0
+                if self._native_ctx is not None:
+                    tr_fn = NATIVE_LIB.pf3d_render_voxel_translucent_range_ctx
+                    tr_prefix = (self._native_ctx,)
+                else:
+                    tr_fn = NATIVE_LIB.pf3d_render_voxel_translucent_range
+                    tr_prefix = ()
                 if straddle_tr:
                     straddle_tr.sort(key=lambda e: e[0], reverse=True)
                     for d_val, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in straddle_tr:
                         tr_cursor = int(
-                            NATIVE_LIB.pf3d_render_voxel_translucent_range(
+                            tr_fn(
+                                *tr_prefix,
                                 fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
                                 a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr,
                                 tr_cursor, float(d_val),
@@ -1070,7 +1009,8 @@ class Renderer3D:
                             fog_r, fog_g, fog_b, sr, sg, sb, alp,
                             a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
                         )
-                NATIVE_LIB.pf3d_render_voxel_translucent_range(
+                tr_fn(
+                    *tr_prefix,
                     fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
                     a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr,
                     tr_cursor, -1.0,
@@ -1126,8 +1066,7 @@ class Renderer3D:
         dynamic_lights: list[PointLight] | None = None,
     ) -> int:
         """100% Pure-NumPy portable fallback Z-Buffer textured pipeline (used when C99 binary is unavailable/disabled)."""
-        scr_w, scr_h = screen.get_size()
-        self.width, self.height = scr_w, scr_h
+        scr_w, scr_h = self._sync_viewport(screen)
         rast = self._get_rasterizer(scr_w, scr_h)
         rw, rh = rast.width, rast.height
 
@@ -1396,8 +1335,7 @@ class Renderer3D:
         highlight_hit: VoxelHit | None = None,
         dynamic_lights: list[PointLight] | None = None,
     ) -> int:
-        scr_w, scr_h = screen.get_size()
-        self.width, self.height = scr_w, scr_h
+        scr_w, scr_h = self._sync_viewport(screen)
         half_w = scr_w * 0.5
         half_h = scr_h * 0.5
         focal = 1.0 / math.tan(math.radians(camera.fov) * 0.5)
@@ -1416,6 +1354,8 @@ class Renderer3D:
                 voxel_world, cam_pos, view_mat, near_z, far_z, half_w, half_h, proj_scale
             )
             quads_w, normals_w, colors_w = data["quads"], data["normals"], data["colors"]
+            emissive_w = data.get("emissive")
+            ao_w = data.get("ao")
             if len(quads_w) > 0:
                 centers_w = quads_w.mean(axis=1)
                 to_face = centers_w - cam_pos[None, :]
@@ -1425,6 +1365,8 @@ class Renderer3D:
                     q_vis = quads_w[front_mask]
                     n_vis = normals_w[front_mask]
                     c_vis = colors_w[front_mask]
+                    em_vis = emissive_w[front_mask] if emissive_w is not None else np.zeros(len(q_vis), dtype=np.float32)
+                    ao_vis = ao_w[front_mask] if ao_w is not None else np.ones(len(q_vis), dtype=np.float32)
                     cent_vis = centers_w[front_mask]
 
                     k_vis = len(q_vis)
@@ -1442,6 +1384,8 @@ class Renderer3D:
                         q_cam = q_cam[depth_mask]
                         n_vis = n_vis[depth_mask]
                         c_vis = c_vis[depth_mask]
+                        em_vis = em_vis[depth_mask]
+                        ao_vis = ao_vis[depth_mask]
                         cent_vis = cent_vis[depth_mask]
                         min_z = min_z[depth_mask]
 
@@ -1472,11 +1416,12 @@ class Renderer3D:
                             1.06,
                             np.where(
                                 n_vis[:, 1] < -0.5,
-                                0.65,
+                                0.64,
                                 np.where(np.abs(n_vis[:, 0]) > 0.5, 0.84, 0.94),
                             ),
                         ).astype(np.float32)
-                        lit_colors = c_vis * (rgb_int * face_bias[:, None])
+                        shades_rgb = np.clip(rgb_int * face_bias[:, None] * ao_vis[:, None] + em_vis[:, None], 0.15, 1.45)
+                        lit_colors = c_vis * shades_rgb
                         final_colors = self.fog.apply_to_colors(lit_colors, depths).astype(np.int32)
 
                         all_in_front = min_z >= near_z
@@ -1485,7 +1430,7 @@ class Renderer3D:
                             d_fast = depths[all_in_front]
                             col_fast = final_colors[all_in_front]
 
-                            z_safe = q_fast[:, :, 2]
+                            z_safe = np.maximum(q_fast[:, :, 2], max(1e-4, near_z * 0.5))
                             sx = np.rint(half_w + (q_fast[:, :, 0] / z_safe) * proj_scale).astype(np.int32)
                             sy = np.rint(half_h - (q_fast[:, :, 1] / z_safe) * proj_scale).astype(np.int32)
 
@@ -1595,16 +1540,40 @@ class Renderer3D:
             dtype=np.float32,
         )
         corners_c = camera.world_to_camera(corners_w)
-        if float(np.min(corners_c[:, 2])) < camera.near:
+        near_z = camera.near
+        if float(np.max(corners_c[:, 2])) < near_z:
             return
         scr_w, scr_h = screen.get_size()
-        pts_2d = camera.project_camera_vertices(corners_c, scr_w, scr_h)
+        focal = 1.0 / math.tan(math.radians(camera.fov) * 0.5)
+        half_w = scr_w * 0.5
+        half_h = scr_h * 0.5
+        scale = focal * half_h
         edges = [
             (0, 1), (1, 2), (2, 3), (3, 0),
             (4, 5), (5, 6), (6, 7), (7, 4),
             (0, 4), (1, 5), (2, 6), (3, 7),
         ]
         for i0, i1 in edges:
-            p0 = (int(round(float(pts_2d[i0, 0]))), int(round(float(pts_2d[i0, 1]))))
-            p1 = (int(round(float(pts_2d[i1, 0]))), int(round(float(pts_2d[i1, 1]))))
-            pygame.draw.line(screen, color, p0, p1, width)
+            p0 = corners_c[i0]
+            p1 = corners_c[i1]
+            z0 = float(p0[2])
+            z1 = float(p1[2])
+            if z0 < near_z and z1 < near_z:
+                continue
+            if z0 < near_z:
+                t = (near_z - z0) / max(1e-7, z1 - z0)
+                p0 = p0 + t * (p1 - p0)
+                z0 = near_z
+            elif z1 < near_z:
+                t = (near_z - z1) / max(1e-7, z0 - z1)
+                p1 = p1 + t * (p0 - p1)
+                z1 = near_z
+            sx0 = half_w + (float(p0[0]) / z0) * scale
+            sy0 = half_h - (float(p0[1]) / z0) * scale
+            sx1 = half_w + (float(p1[0]) / z1) * scale
+            sy1 = half_h - (float(p1[1]) / z1) * scale
+            if not (math.isfinite(sx0) and math.isfinite(sy0) and math.isfinite(sx1) and math.isfinite(sy1)):
+                continue
+            s0 = (int(round(sx0)), int(round(sy0)))
+            s1 = (int(round(sx1)), int(round(sy1)))
+            pygame.draw.line(screen, color, s0, s1, width)

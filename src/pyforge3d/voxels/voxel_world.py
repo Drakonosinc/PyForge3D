@@ -27,16 +27,23 @@ class VoxelMaterial:
     name: str = ""
 
     def __post_init__(self) -> None:
-        if self.top is None:
+        if self.top is not None:
+            object.__setattr__(self, "top", (int(self.top[0]), int(self.top[1]), int(self.top[2])))
+        else:
             col = self.top_texture.avg_color if self.top_texture is not None else (
                 self.side_texture.avg_color if self.side_texture is not None else (180, 180, 180)
             )
-            object.__setattr__(self, "top", col)
-        if self.side is None:
+            object.__setattr__(self, "top", (int(col[0]), int(col[1]), int(col[2])))
+        if self.side is not None:
+            object.__setattr__(self, "side", (int(self.side[0]), int(self.side[1]), int(self.side[2])))
+        else:
             col = self.side_texture.avg_color if self.side_texture is not None else self.top
-            object.__setattr__(self, "side", col)
-        if self.bottom is None and self.bottom_texture is not None:
-            object.__setattr__(self, "bottom", self.bottom_texture.avg_color)
+            object.__setattr__(self, "side", (int(col[0]), int(col[1]), int(col[2])))
+        if self.bottom is not None:
+            object.__setattr__(self, "bottom", (int(self.bottom[0]), int(self.bottom[1]), int(self.bottom[2])))
+        elif self.bottom_texture is not None:
+            col = self.bottom_texture.avg_color
+            object.__setattr__(self, "bottom", (int(col[0]), int(col[1]), int(col[2])))
 
     @property
     def is_transparent(self) -> bool:
@@ -106,24 +113,27 @@ _VOXEL_FACES: list[tuple[tuple[int, int, int], np.ndarray]] = [
 
 class VoxelWorld:
     """
-    Minecraft-style 3D Voxel block manager with automatic Neighbor Face Culling,
-    vectorized quad buffer caching, procedural terrain generation, and 3D DDA Raycasting.
+    Minecraft-style 3D Voxel block manager backed by `ChunkedVoxelWorld` (single unified meshing,
+    AO, raycasting, and physics path) with O(1) incremental chunk updates, procedural terrain
+    generation, and 3D DDA Raycasting.
     Each block at integer coordinate (bx, by, bz) occupies [bx, bx+1] x [by, by+1] x [bz, bz+1].
     """
 
-    def __init__(self) -> None:
+    def __init__(self, chunk_size: int = 16) -> None:
+        from .chunked_world import ChunkedVoxelWorld
+
+        self._chunked = ChunkedVoxelWorld(
+            chunk_size=max(4, int(chunk_size)),
+            generator_fn=None,
+            greedy_meshing=False,
+        )
         self.blocks: dict[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial] = {}
-        self.atlas: TextureAtlas = TextureAtlas()
-        self._dirty: bool = True
-        self._cached_quads: np.ndarray = np.empty((0, 4, 3), dtype=np.float32)
-        self._cached_normals: np.ndarray = np.empty((0, 3), dtype=np.float32)
-        self._cached_colors: np.ndarray = np.empty((0, 3), dtype=np.float32)
-        self._cached_textures: list[Texture2D | None] = []
-        self._cached_tex_ids: np.ndarray = np.empty((0,), dtype=np.int32)
-        self._cached_alphas: np.ndarray = np.empty((0,), dtype=np.uint8)
-        self._cached_emissive: np.ndarray = np.empty((0,), dtype=np.float32)
-        self._cached_ao: np.ndarray = np.empty((0,), dtype=np.float32)
-        self._cached_is_translucent: np.ndarray = np.empty((0,), dtype=bool)
+        self.atlas: TextureAtlas = self._chunked.atlas
+        self._lock = self._chunked._lock
+
+    @property
+    def _dirty(self) -> bool:
+        return any(ch.dirty for ch in self._chunked.chunks.values())
 
     @staticmethod
     def _coerce_material(color: tuple[int, int, int] | VoxelMaterial) -> tuple[int, int, int] | VoxelMaterial:
@@ -134,20 +144,27 @@ class VoxelWorld:
     def set_block(self, x: int, y: int, z: int, color: tuple[int, int, int] | VoxelMaterial = (56, 189, 248)) -> None:
         pos = (math.floor(x), math.floor(y), math.floor(z))
         mat = self._coerce_material(color)
-        if self.blocks.get(pos) != mat:
-            self.blocks[pos] = mat
-            self._dirty = True
+        with self._lock:
+            if self.blocks.get(pos) != mat:
+                self.blocks[pos] = mat
+                self._chunked.set_block_raw(pos[0], pos[1], pos[2], mat)
 
     def remove_block(self, x: int, y: int, z: int) -> bool:
         pos = (math.floor(x), math.floor(y), math.floor(z))
-        if pos in self.blocks:
-            del self.blocks[pos]
-            self._dirty = True
-            return True
-        return False
+        with self._lock:
+            if pos in self.blocks:
+                del self.blocks[pos]
+                self._chunked.remove_block(pos[0], pos[1], pos[2])
+                self._chunked._overrides.pop(pos, None)
+                return True
+            return False
 
     def has_block(self, x: int, y: int, z: int) -> bool:
         return (math.floor(x), math.floor(y), math.floor(z)) in self.blocks
+
+    def is_loaded(self, x: float, z: float) -> bool:
+        del x, z
+        return True
 
     def is_solid(self, x: int, y: int, z: int) -> bool:
         mat = self.blocks.get((math.floor(x), math.floor(y), math.floor(z)))
@@ -160,9 +177,7 @@ class VoxelWorld:
 
     def get_highest_solid_y(self, x: int, z: int) -> int | None:
         """Return the highest solid block Y index at column (x, z), or None if empty."""
-        ix, iz = math.floor(x), math.floor(z)
-        ys = [by for (bx, by, bz) in self.blocks.keys() if bx == ix and bz == iz]
-        return max(ys) if ys else None
+        return self._chunked.get_highest_solid_y(x, z)
 
     def place_tree(
         self,
@@ -191,8 +206,9 @@ class VoxelWorld:
         self.set_block(tx, crown_base + 2, tz, leaf_color)
 
     def clear(self) -> None:
-        self.blocks.clear()
-        self._dirty = True
+        with self._lock:
+            self.blocks.clear()
+            self._chunked.clear()
 
     def export_blocks(self, material_to_id) -> list[list[Any]]:
         """Export all blocks as JSON-friendly `[x, y, z, material_id]` records."""
@@ -200,17 +216,20 @@ class VoxelWorld:
 
     def import_blocks(self, records: list[list[Any]], id_to_material) -> int:
         """Load blocks from `export_blocks()` records, returning the number of imported blocks."""
-        self.clear()
-        count = 0
-        for rec in records:
-            if len(rec) < 4:
-                continue
-            mat = id_to_material(rec[3])
-            if mat is not None:
-                self.blocks[(int(rec[0]), int(rec[1]), int(rec[2]))] = mat
-                count += 1
-        self._dirty = True
-        return count
+        with self._lock:
+            self.clear()
+            count = 0
+            for rec in records:
+                if len(rec) < 4:
+                    continue
+                mat = id_to_material(rec[3])
+                if mat is not None:
+                    pos = (int(rec[0]), int(rec[1]), int(rec[2]))
+                    coerced = self._coerce_material(mat)
+                    self.blocks[pos] = coerced
+                    self._chunked.set_block_raw(pos[0], pos[1], pos[2], coerced)
+                    count += 1
+            return count
 
     def generate_flat_terrain(
         self,
@@ -249,186 +268,75 @@ class VoxelWorld:
                     col = palette[min(y, len(palette) - 1)]
                     self.set_block(x, y, z, col)
 
-    def _rebuild_cache(self) -> None:
-        quads_list: list[np.ndarray] = []
-        normals_list: list[tuple[int, int, int]] = []
-        colors_list: list[tuple[int, int, int]] = []
-        textures_list: list[Texture2D | None] = []
-        tex_ids_list: list[int] = []
-        alphas_list: list[int] = []
-        emissive_list: list[float] = []
-        ao_list: list[float] = []
-        translucent_list: list[bool] = []
-        atlas_reg = self.atlas.register
-
-        blocks_dict = self.blocks
-        for (bx, by, bz), mat in blocks_dict.items():
-            offset = np.array([bx, by, bz], dtype=np.float32)
-            is_mat = isinstance(mat, VoxelMaterial)
-            mat_trans = mat.is_transparent if is_mat else False
-            mat_alpha = mat.alpha if is_mat else 255
-            mat_emissive = mat.emissive if is_mat else 0.0
-
-            for (nx, ny, nz), unit_quad in _VOXEL_FACES:
-                neighbor = blocks_dict.get((bx + nx, by + ny, bz + nz))
-                if neighbor is not None:
-                    n_trans = neighbor.is_transparent if isinstance(neighbor, VoxelMaterial) else False
-                    if not n_trans:
-                        continue
-                    if mat_trans and n_trans:
-                        continue
-
-                quads_list.append(unit_quad + offset)
-                normals_list.append((nx, ny, nz))
-                face_rgb = mat.color_for_normal((nx, ny, nz)) if is_mat else mat
-                colors_list.append(face_rgb)
-                tex = mat.texture_for_normal((nx, ny, nz)) if is_mat else None
-                textures_list.append(tex)
-                tex_ids_list.append(atlas_reg(tex))
-                alphas_list.append(mat_alpha)
-                emissive_list.append(mat_emissive)
-                translucent_list.append((mat_alpha < 255) or (tex is not None and tex.has_cutout))
-
-                # Lightweight face Ambient Occlusion from upper-adjacent occluders
-                if ny == 1:
-                    occ = 0
-                    for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        if (bx + ox, by + 1, bz + oz) in blocks_dict:
-                            nb = blocks_dict[(bx + ox, by + 1, bz + oz)]
-                            if not (isinstance(nb, VoxelMaterial) and nb.is_transparent):
-                                occ += 1
-                    ao_list.append(max(0.72, 1.0 - occ * 0.065))
-                elif ny == 0:
-                    has_overhang = (bx + nx, by + 1, bz + nz) in blocks_dict
-                    has_floor_edge = (bx + nx, by - 1, bz + nz) in blocks_dict
-                    ao_val = 1.0 - (0.12 if has_overhang else 0.0) - (0.06 if has_floor_edge else 0.0)
-                    ao_list.append(ao_val)
-                else:
-                    ao_list.append(0.88)
-
-        self.atlas.ensure_packed()
-        if quads_list:
-            self._cached_quads = np.asarray(quads_list, dtype=np.float32)
-            self._cached_normals = np.asarray(normals_list, dtype=np.float32)
-            self._cached_colors = np.asarray(colors_list, dtype=np.float32)
-            self._cached_textures = textures_list
-            self._cached_tex_ids = np.asarray(tex_ids_list, dtype=np.int32)
-            self._cached_alphas = np.asarray(alphas_list, dtype=np.uint8)
-            self._cached_emissive = np.asarray(emissive_list, dtype=np.float32)
-            self._cached_ao = np.asarray(ao_list, dtype=np.float32)
-            self._cached_is_translucent = np.asarray(translucent_list, dtype=bool)
-        else:
-            self._cached_quads = np.empty((0, 4, 3), dtype=np.float32)
-            self._cached_normals = np.empty((0, 3), dtype=np.float32)
-            self._cached_colors = np.empty((0, 3), dtype=np.float32)
-            self._cached_textures = []
-            self._cached_tex_ids = np.empty((0,), dtype=np.int32)
-            self._cached_alphas = np.empty((0,), dtype=np.uint8)
-            self._cached_emissive = np.empty((0,), dtype=np.float32)
-            self._cached_ao = np.empty((0,), dtype=np.float32)
-            self._cached_is_translucent = np.empty((0,), dtype=bool)
-
-        self._dirty = False
-
     def get_culled_quads(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Return cached `(quad_vertices (M, 4, 3), quad_normals (M, 3), quad_colors (M, 3))`
         containing ONLY exposed faces whose neighboring voxel cell is empty or transparent.
         """
-        if self._dirty:
-            self._rebuild_cache()
-        return self._cached_quads, self._cached_normals, self._cached_colors
+        return self._chunked.get_culled_quads()
 
     def get_culled_render_data(self) -> dict[str, Any]:
         """Return full culled render batch including textures, atlas IDs, alphas, emissive boost, and AO."""
-        if self._dirty:
-            self._rebuild_cache()
-        return {
-            "quads": self._cached_quads,
-            "normals": self._cached_normals,
-            "colors": self._cached_colors,
-            "uv_scales": np.ones((len(self._cached_quads), 2), dtype=np.float32),
-            "textures": self._cached_textures,
-            "tex_ids": self._cached_tex_ids,
-            "alphas": self._cached_alphas,
-            "emissive": self._cached_emissive,
-            "ao": self._cached_ao,
-            "is_translucent": self._cached_is_translucent,
-            "atlas": self.atlas,
-        }
+        return self._chunked.get_culled_render_data()
+
+    def get_visible_chunks(
+        self,
+        cam_pos: np.ndarray,
+        view_mat: np.ndarray,
+        near_z: float,
+        far_z: float,
+        half_w: float,
+        half_h: float,
+        proj_scale: float,
+        rebuild_budget_ms: float | None = None,
+    ):
+        return self._chunked.get_visible_chunks(
+            cam_pos,
+            view_mat,
+            near_z,
+            far_z,
+            half_w,
+            half_h,
+            proj_scale,
+            rebuild_budget_ms=rebuild_budget_ms,
+        )
+
+    def get_visible_render_data(
+        self,
+        cam_pos: np.ndarray,
+        view_mat: np.ndarray,
+        near_z: float,
+        far_z: float,
+        half_w: float,
+        half_h: float,
+        proj_scale: float,
+        include_textures: bool = True,
+    ) -> dict[str, Any]:
+        return self._chunked.get_visible_render_data(
+            cam_pos,
+            view_mat,
+            near_z,
+            far_z,
+            half_w,
+            half_h,
+            proj_scale,
+            include_textures=include_textures,
+        )
 
     def raycast(
         self,
         origin: tuple[float, float, float] | np.ndarray,
         direction: tuple[float, float, float] | np.ndarray,
         max_distance: float = 8.0,
+        skip_non_solid: bool = True,
     ) -> VoxelHit | None:
         """
         Fast 3D DDA Voxel Raycast (Amanatides & Woo algorithm).
         Finds the first solid voxel block intersected by the ray `origin + t * direction` within `max_distance`.
         """
-        if not self.blocks:
-            return None
-
-        ox, oy, oz = float(origin[0]), float(origin[1]), float(origin[2])
-        dx, dy, dz = float(direction[0]), float(direction[1]), float(direction[2])
-        length = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if length < 1e-8:
-            return None
-        dx, dy, dz = dx / length, dy / length, dz / length
-
-        vx, vy, vz = math.floor(ox), math.floor(oy), math.floor(oz)
-
-        step_x = 1 if dx > 0 else (-1 if dx < 0 else 0)
-        step_y = 1 if dy > 0 else (-1 if dy < 0 else 0)
-        step_z = 1 if dz > 0 else (-1 if dz < 0 else 0)
-
-        t_delta_x = abs(1.0 / dx) if abs(dx) > 1e-8 else float("inf")
-        t_delta_y = abs(1.0 / dy) if abs(dy) > 1e-8 else float("inf")
-        t_delta_z = abs(1.0 / dz) if abs(dz) > 1e-8 else float("inf")
-
-        t_max_x = ((vx + 1.0 - ox) if step_x > 0 else (ox - vx)) * t_delta_x if step_x != 0 else float("inf")
-        t_max_y = ((vy + 1.0 - oy) if step_y > 0 else (oy - vy)) * t_delta_y if step_y != 0 else float("inf")
-        t_max_z = ((vz + 1.0 - oz) if step_z > 0 else (oz - vz)) * t_delta_z if step_z != 0 else float("inf")
-
-        dist = 0.0
-        last_normal = (0, 1, 0)
-
-        while dist <= max_distance:
-            pos = (vx, vy, vz)
-            if pos in self.blocks:
-                adj = (vx + last_normal[0], vy + last_normal[1], vz + last_normal[2])
-                raw_mat = self.blocks[pos]
-                hit_rgb = raw_mat.color_for_normal(last_normal) if isinstance(raw_mat, VoxelMaterial) else raw_mat
-                return VoxelHit(
-                    block_pos=pos,
-                    face_normal=last_normal,
-                    adjacent_pos=adj,
-                    distance=dist,
-                    color=hit_rgb,
-                )
-
-            if t_max_x < t_max_y:
-                if t_max_x < t_max_z:
-                    vx += step_x
-                    dist = t_max_x
-                    t_max_x += t_delta_x
-                    last_normal = (-step_x, 0, 0)
-                else:
-                    vz += step_z
-                    dist = t_max_z
-                    t_max_z += t_delta_z
-                    last_normal = (0, 0, -step_z)
-            else:
-                if t_max_y < t_max_z:
-                    vy += step_y
-                    dist = t_max_y
-                    t_max_y += t_delta_y
-                    last_normal = (0, -step_y, 0)
-                else:
-                    vz += step_z
-                    dist = t_max_z
-                    t_max_z += t_delta_z
-                    last_normal = (0, 0, -step_z)
-
-        return None
+        return self._chunked.raycast(
+            origin,
+            direction,
+            max_distance=max_distance,
+            skip_non_solid=skip_non_solid,
+        )

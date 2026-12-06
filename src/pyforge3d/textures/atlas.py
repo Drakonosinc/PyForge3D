@@ -86,8 +86,11 @@ class TextureAtlas:
             raise ValueError("Animated/updated texture dimensions must match the target Texture2D.")
 
         np.copyto(target.rgb, src_rgb)
-        if src_alp is not None and target.alpha is not None:
-            np.copyto(target.alpha, src_alp)
+        if src_alp is not None:
+            if target.alpha is None:
+                target.alpha = np.ascontiguousarray(src_alp, dtype=np.uint8)
+            else:
+                np.copyto(target.alpha, src_alp)
             target.has_cutout = bool(np.any(target.alpha < 245))
 
         mean_rgb = target.rgb.reshape(-1, 3).mean(axis=0)
@@ -105,6 +108,8 @@ class TextureAtlas:
         n_texels = target.width * target.height
         rgb_flat_src = np.ascontiguousarray(src_rgb.reshape(n_texels, 3), dtype=np.uint8)
         self._rgb_chunks[tid] = rgb_flat_src
+        cutout_flag = 1 if target.has_cutout else 0
+        self._has_cutout[tid] = cutout_flag
         if src_alp is not None:
             alp_flat_src = np.ascontiguousarray(src_alp.reshape(n_texels), dtype=np.uint8)
             self._alpha_chunks[tid] = alp_flat_src
@@ -114,6 +119,7 @@ class TextureAtlas:
         if not self._dirty:
             off = self._offsets[tid]
             self.rgb_flat[off : off + n_texels] = rgb_flat_src
+            self.has_cutout[tid] = cutout_flag
             if alp_flat_src is not None:
                 self.alpha_flat[off : off + n_texels] = alp_flat_src
         return True

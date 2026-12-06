@@ -28,7 +28,7 @@ keywords = [
     "3d-graphics",
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
@@ -36,8 +36,15 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Games/Entertainment",
     "Topic :: Multimedia :: Graphics :: 3D Rendering",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
 ]
 
 [project.urls]
@@ -49,4 +56,16 @@ Documentation = "https://deepwiki.com/Drakonosinc/PyForge3D"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pyforge3d = ["renderer/_native_rasterizer.c"]
+pyforge3d = ["py.typed", "renderer/_native_rasterizer.c"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true

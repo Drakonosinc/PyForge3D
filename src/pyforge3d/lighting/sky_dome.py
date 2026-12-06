@@ -60,9 +60,12 @@ class SkyDome3D:
         self._sky_cache_surf: pygame.Surface | None = None
         self._cloud_surf_size: tuple[int, int] | None = None
         self._cloud_surf: pygame.Surface | None = None
+        self._elapsed_time: float = 0.0
+        self._glow_cache: dict[tuple[int, tuple[int, int, int]], pygame.Surface] = {}
 
     def update(self, dt: float) -> None:
         dt = max(0.0, float(dt))
+        self._elapsed_time += dt
         self.time_of_day = (self.time_of_day + self.day_speed * dt) % 1.0
         self._cloud_drift = (self._cloud_drift + 1.2 * dt) % 90.0
 
@@ -106,8 +109,19 @@ class SkyDome3D:
         pal = self.get_atmosphere_palette()
         sun_dir = self.get_sun_direction()
         day_t = float(pal["day_factor"])
-        # Light rays travel opposite to sun position when sun is up, or gentle moonlight from opposite side at night
-        active_to_light = sun_dir if sun_dir[1] >= -0.05 else -sun_dir
+        # Smooth twilight interpolation along a constant-radius arc from moonlight (-sun_dir) through zenith to sunlight (+sun_dir)
+        sun_y = float(sun_dir[1])
+        if sun_y >= 0.25:
+            active_to_light = sun_dir
+        elif sun_y <= -0.25:
+            active_to_light = -sun_dir
+        else:
+            t = (sun_y + 0.25) / 0.50
+            s = t * t * (3.0 - 2.0 * t)
+            mix_sign = 2.0 * s - 1.0
+            zenith_w = math.sqrt(max(0.0, 1.0 - mix_sign * mix_sign))
+            blended = sun_dir * mix_sign + np.array([0.0, zenith_w, 0.0], dtype=np.float32)
+            active_to_light = normalize_vectors(blended)
         light.to_light_dir = normalize_vectors(active_to_light)
         light.ambient = 0.24 + 0.24 * day_t
         light.diffuse = 0.30 + 0.44 * day_t
@@ -124,46 +138,72 @@ class SkyDome3D:
         horizon = pal["horizon"]
         ground = pal["ground"]
 
-        horizon_y = int(h * 0.5 + math.sin(camera.pitch) * h * 0.55)
-        horizon_y = max(-h, min(h * 2, horizon_y))
-
-        cache_key = (w, h, horizon_y // 4, zenith, horizon, ground)
-        if self._sky_cache_key != cache_key or self._sky_cache_surf is None:
-            surf = pygame.Surface((w, h))
-            step = 4
-            for y in range(0, h, step):
-                if y <= horizon_y:
-                    t = max(0.0, min(1.0, (horizon_y - y) / max(1.0, h * 0.65)))
-                    c = _lerp_rgb(horizon, zenith, t)
-                else:
-                    t = max(0.0, min(1.0, (y - horizon_y) / max(1.0, h * 0.45)))
-                    c = _lerp_rgb(horizon, ground, t)
-                pygame.draw.rect(surf, c, (0, y, w, step))
-            self._sky_cache_key = cache_key
-            self._sky_cache_surf = surf
-        screen.blit(self._sky_cache_surf, (0, 0))
-
         view_mat = camera.get_view_matrix_3x3()
         focal = 1.0 / math.tan(math.radians(camera.fov) * 0.5)
         half_w = w * 0.5
         half_h = h * 0.5
         scale = focal * half_h
 
+        pitch_c = max(-1.52, min(1.52, camera.pitch))
+        horizon_y = int(round(half_h + math.tan(pitch_c) * scale))
+        horizon_y = max(-4 * h, min(5 * h, horizon_y))
+
+        roll_rad = float(camera.roll)
+        has_roll = abs(roll_rad) >= 1e-3
+        roll_key = int(round(roll_rad * 100.0)) if has_roll else 0
+
+        cache_key = (w, h, horizon_y // 4, roll_key, zenith, horizon, ground)
+        if self._sky_cache_key != cache_key or self._sky_cache_surf is None:
+            if not has_roll:
+                surf = pygame.Surface((w, h))
+                step = 4
+                for y in range(0, h, step):
+                    if y <= horizon_y:
+                        t = max(0.0, min(1.0, (horizon_y - y) / max(1.0, h * 0.65)))
+                        c = _lerp_rgb(horizon, zenith, t)
+                    else:
+                        t = max(0.0, min(1.0, (y - horizon_y) / max(1.0, h * 0.45)))
+                        c = _lerp_rgb(horizon, ground, t)
+                    pygame.draw.rect(surf, c, (0, y, w, step))
+            else:
+                diag = int(math.ceil(math.hypot(w, h))) + 4
+                grad = pygame.Surface((diag, diag))
+                h_rel = int(round(diag * 0.5 + (horizon_y - half_h)))
+                step = 4
+                for y in range(0, diag, step):
+                    if y <= h_rel:
+                        t = max(0.0, min(1.0, (h_rel - y) / max(1.0, h * 0.65)))
+                        c = _lerp_rgb(horizon, zenith, t)
+                    else:
+                        t = max(0.0, min(1.0, (y - h_rel) / max(1.0, h * 0.45)))
+                        c = _lerp_rgb(horizon, ground, t)
+                    pygame.draw.rect(grad, c, (0, y, diag, step))
+                rot = pygame.transform.rotate(grad, math.degrees(roll_rad))
+                surf = pygame.Surface((w, h))
+                rw_r, rh_r = rot.get_size()
+                surf.blit(rot, ((w - rw_r) // 2, (h - rh_r) // 2))
+            self._sky_cache_key = cache_key
+            self._sky_cache_surf = surf
+        screen.blit(self._sky_cache_surf, (0, 0))
+
         # 1. Twinkling stars at night
         night_f = float(pal["night_factor"])
         if night_f > 0.05:
             star_dirs = np.array([[s[0], s[1], s[2]] for s in self._stars], dtype=np.float32)
             star_cam = star_dirs @ view_mat
-            in_front = star_cam[:, 2] > 0.15
-            if np.any(in_front):
-                sc = star_cam[in_front]
+            in_front_idx = np.flatnonzero(star_cam[:, 2] > 0.15)
+            if len(in_front_idx) > 0:
+                sc = star_cam[in_front_idx]
                 sx = half_w + (sc[:, 0] / sc[:, 2]) * scale
                 sy = half_h - (sc[:, 1] / sc[:, 2]) * scale
-                bri = int(120 + 135 * night_f)
-                star_col = (bri, bri, min(255, bri + 20))
-                for px, py in zip(sx, sy):
-                    ix, iy = int(px), int(py)
+                phase_base = self._elapsed_time * 3.2 + self.time_of_day * 60.0
+                for idx_local, star_idx in enumerate(in_front_idx):
+                    ix, iy = int(sx[idx_local]), int(sy[idx_local])
                     if 0 <= ix < w and 0 <= iy < h:
+                        base_bri = self._stars[int(star_idx)][3]
+                        twinkle = 0.65 + 0.35 * math.sin(phase_base + int(star_idx) * 1.73)
+                        bri = max(40, min(255, int((90 + 165 * night_f) * base_bri * twinkle)))
+                        star_col = (bri, bri, min(255, bri + 20))
                         pygame.draw.rect(screen, star_col, (ix, iy, 2, 2))
 
         # 2. Square Sun & Moon celestial bodies
@@ -177,8 +217,12 @@ class SkyDome3D:
                 bx = int(half_w + (float(bc[0]) / float(bc[2])) * scale)
                 by = int(half_h - (float(bc[1]) / float(bc[2])) * scale)
                 if -sz * 2 < bx < w + sz * 2 and -sz * 2 < by < h + sz * 2:
-                    glow_s = pygame.Surface((sz * 3, sz * 3), pygame.SRCALPHA)
-                    pygame.draw.rect(glow_s, (*glow_col, 70), (sz // 2, sz // 2, sz * 2, sz * 2))
+                    glow_key = (sz, glow_col)
+                    glow_s = self._glow_cache.get(glow_key)
+                    if glow_s is None:
+                        glow_s = pygame.Surface((sz * 3, sz * 3), pygame.SRCALPHA)
+                        pygame.draw.rect(glow_s, (*glow_col, 70), (sz // 2, sz // 2, sz * 2, sz * 2))
+                        self._glow_cache[glow_key] = glow_s
                     screen.blit(glow_s, (bx - int(sz * 1.5), by - int(sz * 1.5)))
                     pygame.draw.rect(screen, body_col, (bx - sz // 2, by - sz // 2, sz, sz))
 

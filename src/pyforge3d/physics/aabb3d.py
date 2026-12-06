@@ -159,6 +159,21 @@ class VoxelPhysicsBody:
             return None
         return (min_bx, max_bx, min_by, max_by, min_bz, max_bz)
 
+    def _overlaps_unloaded_chunk(self, world: VoxelWorld) -> bool:
+        is_loaded_fn = getattr(world, "is_loaded", None)
+        if is_loaded_fn is None:
+            return False
+        eps = 1e-4
+        x0 = math.floor(self.aabb.min_x + eps)
+        x1 = math.floor(self.aabb.max_x - eps)
+        z0 = math.floor(self.aabb.min_z + eps)
+        z1 = math.floor(self.aabb.max_z - eps)
+        for bx in range(x0, x1 + 1):
+            for bz in range(z0, z1 + 1):
+                if not is_loaded_fn(bx, bz):
+                    return True
+        return False
+
     def _collides_with_world(self, world: VoxelWorld) -> bool:
         return self._colliding_bounds(world) is not None
 
@@ -166,6 +181,12 @@ class VoxelPhysicsBody:
         """Advance physics by dt seconds with substepping, flush voxel snapping, and per-axis collision resolution."""
         dt = max(0.0, min(0.1, float(dt)))
         if dt == 0.0:
+            return self.position
+
+        if self._overlaps_unloaded_chunk(world):
+            self.vx = 0.0
+            self.vy = 0.0
+            self.vz = 0.0
             return self.position
 
         half_w = self.aabb.width * 0.5
@@ -186,26 +207,36 @@ class VoxelPhysicsBody:
             # Resolve X axis
             dx = self.vx * sub_dt
             if dx != 0.0:
+                prev_x = self.aabb.x
                 self.aabb.x += dx
-                bounds = self._colliding_bounds(world)
-                if bounds is not None:
-                    if dx > 0.0:
-                        self.aabb.x = bounds[0] - half_w
-                    else:
-                        self.aabb.x = bounds[1] + 1.0 + half_w
+                if self._overlaps_unloaded_chunk(world):
+                    self.aabb.x = prev_x
                     self.vx = 0.0
+                else:
+                    bounds = self._colliding_bounds(world)
+                    if bounds is not None:
+                        if dx > 0.0:
+                            self.aabb.x = bounds[0] - half_w
+                        else:
+                            self.aabb.x = bounds[1] + 1.0 + half_w
+                        self.vx = 0.0
 
             # Resolve Z axis
             dz = self.vz * sub_dt
             if dz != 0.0:
+                prev_z = self.aabb.z
                 self.aabb.z += dz
-                bounds = self._colliding_bounds(world)
-                if bounds is not None:
-                    if dz > 0.0:
-                        self.aabb.z = bounds[4] - half_d
-                    else:
-                        self.aabb.z = bounds[5] + 1.0 + half_d
+                if self._overlaps_unloaded_chunk(world):
+                    self.aabb.z = prev_z
                     self.vz = 0.0
+                else:
+                    bounds = self._colliding_bounds(world)
+                    if bounds is not None:
+                        if dz > 0.0:
+                            self.aabb.z = bounds[4] - half_d
+                        else:
+                            self.aabb.z = bounds[5] + 1.0 + half_d
+                        self.vz = 0.0
 
             # Resolve Y axis
             dy = self.vy * sub_dt
@@ -220,7 +251,7 @@ class VoxelPhysicsBody:
                     else:
                         self.aabb.y = bounds[2] - half_h
                     self.vy = 0.0
-            on_ground_any = on_ground_sub
+            on_ground_any = on_ground_any or on_ground_sub
 
         self.on_ground = on_ground_any
         return self.position

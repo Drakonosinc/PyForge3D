@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +26,105 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
 
-      - name: Run unit tests
+      - name: Run unit tests (default backend)
         env:
           SDL_VIDEODRIVER: dummy
         run: python -m unittest discover -s tests -v
+
+      - name: Run unit tests (forced NumPy fallback)
+        env:
+          SDL_VIDEODRIVER: dummy
+          PYFORGE3D_NATIVE: "0"
+        run: python -m unittest discover -s tests -v
+
+  test-no-compiler:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package in isolated venv
+        run: |
+          python -m venv .venv_noc
+          .venv_noc/bin/python -m pip install --upgrade pip
+          .venv_noc/bin/pip install -e .
+
+      - name: Run unit tests without C compiler on PATH
+        env:
+          SDL_VIDEODRIVER: dummy
+        run: |
+          env PATH="$PWD/.venv_noc/bin:/bin" \
+            .venv_noc/bin/python -c "import pyforge3d; assert not pyforge3d.HAS_NATIVE_RASTERIZER"
+          env PATH="$PWD/.venv_noc/bin:/bin" \
+            .venv_noc/bin/python -m unittest discover -s tests -v
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Compile C99 engine with ASan + UBSan + strict warnings
+        run: |
+          gcc -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -shared -fPIC -pthread \
+            src/pyforge3d/renderer/_native_rasterizer.c \
+            -o /tmp/libpf3d_san.so -lm
+
+      - name: Run sanitizer smoke & fuzz test
+        env:
+          SDL_VIDEODRIVER: dummy
+          ASAN_OPTIONS: "detect_leaks=0"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ASAN_LIB=$(gcc -print-file-name=libasan.so)
+          LD_PRELOAD="$ASAN_LIB" python - <<'PY'
+          import ctypes, numpy as np, pygame
+          from pyforge3d.renderer import native_bridge
+          lib = native_bridge._try_load("/tmp/libpf3d_san.so")
+          assert lib is not None
+          native_bridge.NATIVE_LIB = lib
+          native_bridge.HAS_NATIVE_RASTERIZER = True
+          import pyforge3d.renderer.renderer3d as r3d
+          r3d.NATIVE_LIB = lib
+          r3d.HAS_NATIVE_RASTERIZER = True
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests")
+          res = unittest.TextTestRunner(verbosity=2).run(suite)
+          assert res.wasSuccessful()
+          PY
+
+  lint-and-types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and dev tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run ruff lint (including F811 redefinition check)
+        run: ruff check src tests benchmarks
+
+      - name: Run mypy type check
+        run: mypy src/pyforge3d

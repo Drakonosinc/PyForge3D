@@ -25,9 +25,47 @@ class Camera3D:
         self.yaw: float = float(yaw)
         self.pitch: float = float(pitch)
         self.roll: float = float(roll)
-        self.fov: float = max(20.0, min(140.0, float(fov)))
-        self.near: float = max(0.05, float(near))
-        self.far: float = max(self.near + 1.0, float(far))
+        self._fov: float = 70.0
+        self._near: float = 0.15
+        self._far: float = 80.0
+        self.fov = fov
+        self.near = near
+        self.far = far
+
+    @property
+    def fov(self) -> float:
+        return self._fov
+
+    @fov.setter
+    def fov(self, value: float) -> None:
+        v = float(value)
+        if not math.isfinite(v):
+            raise ValueError("Camera3D.fov must be finite.")
+        self._fov = max(20.0, min(140.0, v))
+
+    @property
+    def near(self) -> float:
+        return self._near
+
+    @near.setter
+    def near(self, value: float) -> None:
+        v = float(value)
+        if not math.isfinite(v):
+            raise ValueError("Camera3D.near must be finite.")
+        self._near = max(0.05, v)
+        if self._far < self._near + 1.0:
+            self._far = self._near + 1.0
+
+    @property
+    def far(self) -> float:
+        return self._far
+
+    @far.setter
+    def far(self, value: float) -> None:
+        v = float(value)
+        if not math.isfinite(v):
+            raise ValueError("Camera3D.far must be finite.")
+        self._far = max(self._near + 1.0, v)
 
     @property
     def position(self) -> np.ndarray:
@@ -132,12 +170,36 @@ class FirstPersonController:
         mouse_sensitivity: float = 0.0025,
         turn_speed: float = 2.2,
         max_pitch: float = 1.48,
+        max_mouse_delta: int = 250,
+        key_forward: int = pygame.K_w,
+        key_backward: int = pygame.K_s,
+        key_left: int = pygame.K_a,
+        key_right: int = pygame.K_d,
+        key_up: int = pygame.K_SPACE,
+        key_down: int = pygame.K_LSHIFT,
+        key_down_alt: tuple[int, ...] = (pygame.K_RSHIFT, pygame.K_c),
+        key_turn_left: int = pygame.K_LEFT,
+        key_turn_right: int = pygame.K_RIGHT,
+        key_look_up: int = pygame.K_UP,
+        key_look_down: int = pygame.K_DOWN,
     ) -> None:
         self.camera = camera
         self.move_speed = float(move_speed)
         self.mouse_sensitivity = float(mouse_sensitivity)
         self.turn_speed = float(turn_speed)
         self.max_pitch = float(max_pitch)
+        self.max_mouse_delta = max(1, int(max_mouse_delta))
+        self.key_forward = int(key_forward)
+        self.key_backward = int(key_backward)
+        self.key_left = int(key_left)
+        self.key_right = int(key_right)
+        self.key_up = int(key_up)
+        self.key_down = int(key_down)
+        self.key_down_alt = tuple(int(k) for k in key_down_alt)
+        self.key_turn_left = int(key_turn_left)
+        self.key_turn_right = int(key_turn_right)
+        self.key_look_up = int(key_look_up)
+        self.key_look_down = int(key_look_down)
         self.mouse_captured: bool = False
 
     def set_mouse_capture(self, captured: bool) -> None:
@@ -157,7 +219,7 @@ class FirstPersonController:
             if self.mouse_captured or pygame.mouse.get_pressed()[2] or pygame.mouse.get_pressed()[1]:
                 rel_x, rel_y = event.rel
                 # Ignore initial jump spike when grabbing mouse
-                if abs(rel_x) < 250 and abs(rel_y) < 250:
+                if abs(rel_x) < self.max_mouse_delta and abs(rel_y) < self.max_mouse_delta:
                     self.handle_mouse_motion(rel_x, rel_y)
                     return True
         return False
@@ -169,29 +231,60 @@ class FirstPersonController:
     def handle_mouse_motion(self, rel_x: int, rel_y: int) -> None:
         self.rotate(rel_x * self.mouse_sensitivity, -rel_y * self.mouse_sensitivity)
 
-    def get_desired_velocity(
+    def look(
         self,
         dt: float,
         keys=None,
-        key_forward: int = pygame.K_w,
-        key_backward: int = pygame.K_s,
-        key_left: int = pygame.K_a,
-        key_right: int = pygame.K_d,
-        key_up: int = pygame.K_SPACE,
-        key_down: int = pygame.K_LSHIFT,
+        key_turn_left: int | None = None,
+        key_turn_right: int | None = None,
+        key_look_up: int | None = None,
+        key_look_down: int | None = None,
+    ) -> tuple[float, float]:
+        """Apply keyboard look rotation from arrow/configured keys and return `(delta_yaw, delta_pitch)`."""
+        if keys is None:
+            keys = pygame.key.get_pressed()
+        k_tl = self.key_turn_left if key_turn_left is None else key_turn_left
+        k_tr = self.key_turn_right if key_turn_right is None else key_turn_right
+        k_lu = self.key_look_up if key_look_up is None else key_look_up
+        k_ld = self.key_look_down if key_look_down is None else key_look_down
+
+        yaw_input = float(bool(keys[k_tr])) - float(bool(keys[k_tl]))
+        pitch_input = float(bool(keys[k_lu])) - float(bool(keys[k_ld]))
+        dyaw = yaw_input * self.turn_speed * dt
+        dpitch = pitch_input * self.turn_speed * dt
+        if dyaw != 0.0 or dpitch != 0.0:
+            self.rotate(dyaw, dpitch)
+        return (dyaw, dpitch)
+
+    def get_desired_velocity(
+        self,
+        dt: float = 0.0,
+        keys=None,
+        key_forward: int | None = None,
+        key_backward: int | None = None,
+        key_left: int | None = None,
+        key_right: int | None = None,
+        key_up: int | None = None,
+        key_down: int | None = None,
+        key_down_alt: tuple[int, ...] | None = None,
     ) -> tuple[float, float, float]:
-        """Compute desired (vx, vy, vz) velocity from keyboard state and process arrow-key look rotation."""
+        """Compute desired `(vx, vy, vz)` velocity from keyboard state without mutating camera orientation."""
+        del dt  # kept for backwards-compatible signature
         if keys is None:
             keys = pygame.key.get_pressed()
 
-        yaw_input = float(bool(keys[pygame.K_RIGHT])) - float(bool(keys[pygame.K_LEFT]))
-        pitch_input = float(bool(keys[pygame.K_UP])) - float(bool(keys[pygame.K_DOWN]))
-        if yaw_input != 0.0 or pitch_input != 0.0:
-            self.rotate(yaw_input * self.turn_speed * dt, pitch_input * self.turn_speed * dt)
+        kf = self.key_forward if key_forward is None else key_forward
+        kb = self.key_backward if key_backward is None else key_backward
+        kl = self.key_left if key_left is None else key_left
+        kr = self.key_right if key_right is None else key_right
+        ku = self.key_up if key_up is None else key_up
+        kd = self.key_down if key_down is None else key_down
+        kd_alt = self.key_down_alt if key_down_alt is None else key_down_alt
 
-        fwd_input = float(bool(keys[key_forward])) - float(bool(keys[key_backward]))
-        right_input = float(bool(keys[key_right])) - float(bool(keys[key_left]))
-        up_input = float(bool(keys[key_up])) - float(bool(keys[key_down] or keys[pygame.K_RSHIFT] or keys[pygame.K_c]))
+        fwd_input = float(bool(keys[kf])) - float(bool(keys[kb]))
+        right_input = float(bool(keys[kr])) - float(bool(keys[kl]))
+        down_pressed = bool(keys[kd]) or any(bool(keys[k]) for k in kd_alt)
+        up_input = float(bool(keys[ku])) - float(down_pressed)
 
         move_vec = self.camera.forward_flat * fwd_input + self.camera.right * right_input
         horiz_norm = float(np.linalg.norm(move_vec))
@@ -209,6 +302,9 @@ class FirstPersonController:
         Process keyboard input (WASD for movement, Arrow keys for camera rotation, Space/LShift for vertical).
         Returns the world-space displacement vector applied to the camera.
         """
+        if keys is None:
+            keys = pygame.key.get_pressed()
+        self.look(dt, keys=keys)
         vx, vy, vz = self.get_desired_velocity(dt, keys=keys)
         displacement = np.array([vx * dt, (vy * dt) if fly_mode else 0.0, vz * dt], dtype=np.float32)
         self.camera.position = self.camera.position + displacement

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Sequence
 import numpy as np
 from ..math.transforms import Transform3D
@@ -149,7 +150,7 @@ class Mesh3D:
     @classmethod
     def from_obj(
         cls,
-        path_or_text: str,
+        path_or_text: str | os.PathLike[str],
         color: tuple[int, int, int] = (56, 189, 248),
         position: tuple[float, float, float] = (0.0, 0.0, 0.0),
         scale: float | tuple[float, float, float] = 1.0,
@@ -158,20 +159,184 @@ class Mesh3D:
         return OBJLoader.load(path_or_text, color=color, position=position, scale=scale)
 
 
+def _triangulate_polygon(
+    verts_3d: list[tuple[float, float, float]],
+    v_indices: list[int],
+    uv_indices: list[int | None],
+) -> list[tuple[tuple[int, int, int], tuple[int | None, int | None, int | None]]]:
+    """Triangulate a 3D polygon (N >= 3) via 2D projected ear-clipping, preserving winding."""
+    n = len(v_indices)
+    if n < 3:
+        return []
+    if n == 3:
+        return [((v_indices[0], v_indices[1], v_indices[2]), (uv_indices[0], uv_indices[1], uv_indices[2]))]
+
+    # Compute Newell normal to find best 2D projection plane
+    nx = ny = nz = 0.0
+    for i in range(n):
+        x0, y0, z0 = verts_3d[v_indices[i]]
+        x1, y1, z1 = verts_3d[v_indices[(i + 1) % n]]
+        nx += (y0 - y1) * (z0 + z1)
+        ny += (z0 - z1) * (x0 + x1)
+        nz += (x0 - x1) * (y0 + y1)
+
+    ax, ay, az = abs(nx), abs(ny), abs(nz)
+    if ax < 1e-12 and ay < 1e-12 and az < 1e-12:
+        # Degenerate polygon: safe fan fallback
+        return [
+            ((v_indices[0], v_indices[i], v_indices[i + 1]), (uv_indices[0], uv_indices[i], uv_indices[i + 1]))
+            for i in range(1, n - 1)
+        ]
+
+    if ax >= ay and ax >= az:
+        pts_2d = [(verts_3d[vi][1], verts_3d[vi][2]) for vi in v_indices]
+        area_sign = 1.0 if nx > 0.0 else -1.0
+    elif ay >= ax and ay >= az:
+        pts_2d = [(verts_3d[vi][2], verts_3d[vi][0]) for vi in v_indices]
+        area_sign = 1.0 if ny > 0.0 else -1.0
+    else:
+        pts_2d = [(verts_3d[vi][0], verts_3d[vi][1]) for vi in v_indices]
+        area_sign = 1.0 if nz > 0.0 else -1.0
+
+    # Verify actual 2D signed area agrees with area_sign
+    signed_area = 0.0
+    for i in range(n):
+        px0, py0 = pts_2d[i]
+        px1, py1 = pts_2d[(i + 1) % n]
+        signed_area += px0 * py1 - px1 * py0
+    orient = 1.0 if signed_area >= 0.0 else -1.0
+    if abs(signed_area) < 1e-12:
+        orient = area_sign
+
+    def _cross(ax0: float, ay0: float, bx0: float, by0: float, cx0: float, cy0: float) -> float:
+        return ((bx0 - ax0) * (cy0 - ay0) - (by0 - ay0) * (cx0 - ax0)) * orient
+
+    def _pt_in_tri(px: float, py: float, ax0: float, ay0: float, bx0: float, by0: float, cx0: float, cy0: float) -> bool:
+        c1 = _cross(ax0, ay0, bx0, by0, px, py)
+        c2 = _cross(bx0, by0, cx0, cy0, px, py)
+        c3 = _cross(cx0, cy0, ax0, ay0, px, py)
+        return c1 >= -1e-7 and c2 >= -1e-7 and c3 >= -1e-7
+
+    rem = list(range(n))
+    tris: list[tuple[tuple[int, int, int], tuple[int | None, int | None, int | None]]] = []
+    guard = 0
+    while len(rem) > 3 and guard < n * n:
+        guard += 1
+        clipped = False
+        m = len(rem)
+        for k in range(m):
+            ip = rem[(k - 1) % m]
+            ic = rem[k]
+            inx = rem[(k + 1) % m]
+            ax0, ay0 = pts_2d[ip]
+            bx0, by0 = pts_2d[ic]
+            cx0, cy0 = pts_2d[inx]
+            if _cross(ax0, ay0, bx0, by0, cx0, cy0) <= 1e-8:
+                continue
+            has_inside = False
+            for o in rem:
+                if o in (ip, ic, inx):
+                    continue
+                ox, oy = pts_2d[o]
+                if _pt_in_tri(ox, oy, ax0, ay0, bx0, by0, cx0, cy0):
+                    has_inside = True
+                    break
+            if not has_inside:
+                tris.append(((v_indices[ip], v_indices[ic], v_indices[inx]), (uv_indices[ip], uv_indices[ic], uv_indices[inx])))
+                del rem[k]
+                clipped = True
+                break
+        if not clipped:
+            break
+
+    if len(rem) == 3:
+        i0, i1, i2 = rem
+        tris.append(((v_indices[i0], v_indices[i1], v_indices[i2]), (uv_indices[i0], uv_indices[i1], uv_indices[i2])))
+    elif len(rem) > 3:
+        i0 = rem[0]
+        for k in range(1, len(rem) - 1):
+            i1, i2 = rem[k], rem[k + 1]
+            tris.append(((v_indices[i0], v_indices[i1], v_indices[i2]), (uv_indices[i0], uv_indices[i1], uv_indices[i2])))
+    return tris
+
+
+def _parse_mtl_file(mtl_path: str) -> dict[str, tuple[tuple[int, int, int] | None, Texture2D | None]]:
+    """Parse a Wavefront .mtl file for diffuse `Kd` colors and `map_Kd` textures."""
+    materials: dict[str, tuple[tuple[int, int, int] | None, Texture2D | None]] = {}
+    mtl_dir = os.path.dirname(os.path.abspath(mtl_path))
+    cur_name: str | None = None
+    cur_col: tuple[int, int, int] | None = None
+    cur_tex: Texture2D | None = None
+
+    with open(mtl_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            key = parts[0].lower()
+            if key == "newmtl" and len(parts) >= 2:
+                if cur_name is not None:
+                    materials[cur_name] = (cur_col, cur_tex)
+                cur_name = line[len(parts[0]) :].strip()
+                cur_col = None
+                cur_tex = None
+            elif key == "kd" and len(parts) >= 4 and cur_name is not None:
+                r = max(0, min(255, int(round(float(parts[1]) * 255.0))))
+                g = max(0, min(255, int(round(float(parts[2]) * 255.0))))
+                b = max(0, min(255, int(round(float(parts[3]) * 255.0))))
+                cur_col = (r, g, b)
+            elif key == "map_kd" and len(parts) >= 2 and cur_name is not None:
+                tex_rel = line[len(parts[0]) :].strip()
+                tex_path = tex_rel if os.path.isabs(tex_rel) else os.path.join(mtl_dir, tex_rel)
+                if os.path.isfile(tex_path):
+                    try:
+                        cur_tex = Texture2D.from_file(tex_path)
+                    except Exception:
+                        cur_tex = None
+    if cur_name is not None:
+        materials[cur_name] = (cur_col, cur_tex)
+    return materials
+
+
 class OBJLoader:
-    """Pure-Python Wavefront .obj parser supporting triangular and polygonal faces."""
+    """Pure-Python Wavefront .obj parser supporting triangular/polygonal faces, UVs, and MTL materials."""
 
     @staticmethod
+    def _resolve_index(raw_idx: int, total: int, line_no: int, kind: str) -> int:
+        if raw_idx == 0:
+            raise ValueError(f"Invalid OBJ {kind} index 0 on line {line_no} (OBJ indices are 1-based).")
+        resolved = total + raw_idx if raw_idx < 0 else raw_idx - 1
+        if resolved < 0 or resolved >= total:
+            raise ValueError(
+                f"OBJ {kind} index {raw_idx} out of range (1..{total}) on line {line_no}."
+            )
+        return resolved
+
+    @classmethod
     def parse_obj_text(
+        cls,
         obj_text: str,
         color: tuple[int, int, int] = (56, 189, 248),
         position: tuple[float, float, float] = (0.0, 0.0, 0.0),
         scale: float | tuple[float, float, float] = 1.0,
+        base_dir: str | None = None,
+        triangulate: bool = True,
     ) -> Mesh3D:
+        text = obj_text.lstrip("\ufeff")
         vertices: list[tuple[float, float, float]] = []
+        uvs: list[tuple[float, float]] = []
         faces: list[tuple[int, ...]] = []
+        face_colors: list[tuple[int, int, int]] = []
+        face_textures: list[Texture2D | None] = []
+        face_uvs: list[np.ndarray | None] = []
 
-        for raw_line in obj_text.splitlines():
+        materials: dict[str, tuple[tuple[int, int, int] | None, Texture2D | None]] = {}
+        active_color: tuple[int, int, int] = color
+        active_tex: Texture2D | None = None
+        any_mtl_data = False
+
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -179,35 +344,94 @@ class OBJLoader:
             prefix = parts[0].lower()
             if prefix == "v" and len(parts) >= 4:
                 vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif prefix == "vt" and len(parts) >= 3:
+                u = float(parts[1])
+                v = 1.0 - float(parts[2])
+                uvs.append((u, v))
+            elif prefix == "mtllib" and len(parts) >= 2 and base_dir is not None:
+                mtl_rel = line[len(parts[0]) :].strip()
+                mtl_path = mtl_rel if os.path.isabs(mtl_rel) else os.path.join(base_dir, mtl_rel)
+                if os.path.isfile(mtl_path):
+                    materials.update(_parse_mtl_file(mtl_path))
+            elif prefix == "usemtl" and len(parts) >= 2:
+                mtl_name = line[len(parts[0]) :].strip()
+                mat_entry = materials.get(mtl_name)
+                if mat_entry is not None:
+                    m_col, m_tex = mat_entry
+                    active_color = m_col if m_col is not None else color
+                    active_tex = m_tex
+                    any_mtl_data = True
+                else:
+                    active_color = color
+                    active_tex = None
             elif prefix == "f" and len(parts) >= 4:
-                face_indices: list[int] = []
+                v_indices: list[int] = []
+                uv_indices: list[int | None] = []
                 for token in parts[1:]:
-                    v_str = token.split("/")[0]
-                    idx = int(v_str)
-                    if idx < 0:
-                        idx = len(vertices) + idx
+                    segs = token.split("/")
+                    v_raw = int(segs[0])
+                    v_indices.append(cls._resolve_index(v_raw, len(vertices), line_no, "vertex"))
+                    if len(segs) >= 2 and segs[1]:
+                        vt_raw = int(segs[1])
+                        uv_indices.append(cls._resolve_index(vt_raw, len(uvs), line_no, "texcoord"))
                     else:
-                        idx = idx - 1
-                    face_indices.append(idx)
-                if len(face_indices) >= 3:
-                    faces.append(tuple(face_indices))
+                        uv_indices.append(None)
+
+                if triangulate and len(v_indices) > 3:
+                    poly_entries = _triangulate_polygon(vertices, v_indices, uv_indices)
+                else:
+                    poly_entries = [(tuple(v_indices), tuple(uv_indices))]  # type: ignore[list-item]
+
+                for f_v, f_uv in poly_entries:
+                    faces.append(f_v)
+                    face_colors.append(active_color)
+                    face_textures.append(active_tex)
+                    if all(ui is not None for ui in f_uv):
+                        face_uvs.append(np.array([uvs[ui] for ui in f_uv], dtype=np.float32))  # type: ignore[index]
+                        any_mtl_data = True
+                    else:
+                        face_uvs.append(None)
 
         if not vertices:
             raise ValueError("OBJ data contains no valid 'v' vertices.")
-        return Mesh3D(vertices=vertices, faces=faces, face_colors=color, position=position, scale=scale)
+        return Mesh3D(
+            vertices=vertices,
+            faces=faces,
+            face_colors=face_colors if any_mtl_data else color,
+            position=position,
+            scale=scale,
+            face_textures=face_textures if any_mtl_data else None,
+            face_uvs=face_uvs if any_mtl_data else None,
+        )
 
     @classmethod
     def load(
         cls,
-        path_or_text: str,
+        path_or_text: str | os.PathLike[str],
         color: tuple[int, int, int] = (56, 189, 248),
         position: tuple[float, float, float] = (0.0, 0.0, 0.0),
         scale: float | tuple[float, float, float] = 1.0,
     ) -> Mesh3D:
-        if "\n" in path_or_text or path_or_text.lstrip().startswith(("v ", "#")):
+        if isinstance(path_or_text, os.PathLike):
+            fs_path = os.fspath(path_or_text)
+            with open(fs_path, "r", encoding="utf-8-sig") as f:
+                return cls.parse_obj_text(
+                    f.read(),
+                    color=color,
+                    position=position,
+                    scale=scale,
+                    base_dir=os.path.dirname(os.path.abspath(fs_path)),
+                )
+        if "\n" in path_or_text or path_or_text.lstrip("\ufeff \t").startswith(("v ", "#", "mtllib ", "o ", "g ")):
             return cls.parse_obj_text(path_or_text, color=color, position=position, scale=scale)
-        with open(path_or_text, "r", encoding="utf-8") as f:
-            return cls.parse_obj_text(f.read(), color=color, position=position, scale=scale)
+        with open(path_or_text, "r", encoding="utf-8-sig") as f:
+            return cls.parse_obj_text(
+                f.read(),
+                color=color,
+                position=position,
+                scale=scale,
+                base_dir=os.path.dirname(os.path.abspath(path_or_text)),
+            )
 
 
 class Primitives:

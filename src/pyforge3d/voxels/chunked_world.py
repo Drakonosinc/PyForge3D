@@ -1,12 +1,48 @@
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 import math
+import threading
 import time
 from typing import Any, Callable
 import numpy as np
 from ..textures.atlas import TextureAtlas
 from ..textures.texture2d import Texture2D
 from .voxel_world import VoxelHit, VoxelMaterial, _VOXEL_FACES
+
+MAX_MATERIALS: int = 32766
+
+
+class _ChunkedBlocksView(Mapping[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial]):
+    """Zero-allocation read-only mapping view over all loaded blocks in a `ChunkedVoxelWorld`."""
+
+    __slots__ = ("_world",)
+
+    def __init__(self, world: ChunkedVoxelWorld) -> None:
+        self._world = world
+
+    def __getitem__(self, key: tuple[int, int, int]) -> tuple[int, int, int] | VoxelMaterial:
+        bx, by, bz = int(key[0]), int(key[1]), int(key[2])
+        cs = self._world.chunk_size
+        ch = self._world.chunks.get((bx // cs, bz // cs))
+        if ch is None:
+            raise KeyError(key)
+        return ch.blocks[(bx, by, bz)]
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, tuple) or len(key) != 3:
+            return False
+        bx, by, bz = int(key[0]), int(key[1]), int(key[2])
+        cs = self._world.chunk_size
+        ch = self._world.chunks.get((bx // cs, bz // cs))
+        return ch is not None and (bx, by, bz) in ch.blocks
+
+    def __iter__(self) -> Iterator[tuple[int, int, int]]:
+        for ch in list(self._world.chunks.values()):
+            yield from ch.blocks.keys()
+
+    def __len__(self) -> int:
+        return sum(len(ch.blocks) for ch in self._world.chunks.values())
 
 
 def _greedy_mesh_slice_python(keys: np.ndarray) -> list[tuple[int, int, int, int, int]]:
@@ -68,6 +104,8 @@ class Chunk3D:
         "_h_span",
         "_grid_dirty",
         "_bounds_dirty",
+        "_col_max_solid_y",
+        "_heightmap_dirty",
         "center_3d",
         "cx_f",
         "cy_f",
@@ -103,6 +141,8 @@ class Chunk3D:
         self._h_span: int = 0
         self._grid_dirty: bool = True
         self._bounds_dirty: bool = True
+        self._col_max_solid_y: dict[tuple[int, int], int] = {}
+        self._heightmap_dirty: bool = True
 
         s = float(self.chunk_size)
         self.cx_f: float = (cx + 0.5) * s
@@ -138,6 +178,7 @@ class ChunkedVoxelWorld:
         self.chunk_size: int = max(4, int(chunk_size))
         self.generator_fn = generator_fn
         self.greedy_meshing: bool = bool(greedy_meshing)
+        self._lock = threading.RLock()
         self.chunks: dict[tuple[int, int], Chunk3D] = {}
         self.atlas: TextureAtlas = TextureAtlas()
         self._overrides: dict[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial | None] = {}
@@ -155,8 +196,9 @@ class ChunkedVoxelWorld:
         self._spillover_by_dst: dict[tuple[int, int], dict[tuple[int, int], dict[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial]]] = {}
         self._spillover_by_src: dict[tuple[int, int], set[tuple[int, int]]] = {}
 
-        # Global material registry (avoids per-block VoxelMaterial dataclass hashing!)
+        # Global material registry (deduplicated by value; bounded to int16 capacity)
         self._mat_by_obj_id: dict[int, int] = {}
+        self._mat_by_val: dict[VoxelMaterial, int] = {}
         self._mat_by_rgb: dict[tuple[int, int, int], int] = {}
         self._mats_list: list[Any] = [None]
         self._mat_tables_dirty: bool = True
@@ -203,10 +245,18 @@ class ChunkedVoxelWorld:
         if isinstance(mat, VoxelMaterial):
             oid = id(mat)
             gid = self._mat_by_obj_id.get(oid)
+            if gid is not None and self._mats_list[gid] is mat:
+                return gid
+            gid = self._mat_by_val.get(mat)
             if gid is not None:
                 return gid
             gid = len(self._mats_list)
+            if gid > MAX_MATERIALS:
+                raise OverflowError(
+                    f"ChunkedVoxelWorld supports at most {MAX_MATERIALS} unique materials (int16 limit)."
+                )
             self._mats_list.append(mat)
+            self._mat_by_val[mat] = gid
             self._mat_by_obj_id[oid] = gid
             self._mat_tables_dirty = True
             return gid
@@ -215,6 +265,10 @@ class ChunkedVoxelWorld:
         if gid is not None:
             return gid
         gid = len(self._mats_list)
+        if gid > MAX_MATERIALS:
+            raise OverflowError(
+                f"ChunkedVoxelWorld supports at most {MAX_MATERIALS} unique materials/colors (int16 limit)."
+            )
         self._mats_list.append(rgb)
         self._mat_by_rgb[rgb] = gid
         self._mat_tables_dirty = True
@@ -275,19 +329,27 @@ class ChunkedVoxelWorld:
         return ch.textures
 
     @property
-    def blocks(self) -> dict[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial]:
-        out: dict[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial] = {}
-        for ch in self.chunks.values():
-            out.update(ch.blocks)
-        return out
+    def blocks(self) -> Mapping[tuple[int, int, int], tuple[int, int, int] | VoxelMaterial]:
+        return _ChunkedBlocksView(self)
 
     @property
     def total_blocks(self) -> int:
         return sum(len(ch.blocks) for ch in self.chunks.values())
 
-    def _chunk_coords(self, x: int, z: int) -> tuple[int, int]:
+    def _chunk_coords(self, x: float, z: float) -> tuple[int, int]:
         cs = self.chunk_size
         return (math.floor(x) // cs, math.floor(z) // cs)
+
+    def is_chunk_loaded(self, cx: int, cz: int) -> bool:
+        if self.generator_fn is None:
+            return True
+        ch = self.chunks.get((int(cx), int(cz)))
+        return ch is not None and ch.generated
+
+    def is_loaded(self, x: float, z: float) -> bool:
+        """Return True if the chunk containing world coordinates `(x, z)` is loaded (or world has no generator)."""
+        cx, cz = self._chunk_coords(x, z)
+        return self.is_chunk_loaded(cx, cz)
 
     def _mark_dirty_with_neighbors(self, x: int, z: int) -> None:
         cs = self.chunk_size
@@ -298,6 +360,7 @@ class ChunkedVoxelWorld:
             ch.dirty = True
             ch._grid_dirty = True
             ch._bounds_dirty = True
+            ch._heightmap_dirty = True
         lx = ix - cx * cs
         lz = iz - cz * cs
         if lx == 0:
@@ -342,54 +405,61 @@ class ChunkedVoxelWorld:
                     del self._spillover_by_dst[dst_key]
 
     def set_block_raw(self, x: int, y: int, z: int, material: tuple[int, int, int] | VoxelMaterial) -> None:
-        ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
-        cs = self.chunk_size
-        cx, cz = ix // cs, iz // cs
-        mat = material if isinstance(material, VoxelMaterial) else (int(material[0]), int(material[1]), int(material[2]))
+        with self._lock:
+            ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
+            cs = self.chunk_size
+            cx, cz = ix // cs, iz // cs
+            mat = material if isinstance(material, VoxelMaterial) else (int(material[0]), int(material[1]), int(material[2]))
 
-        src_key = self._generating_chunk
-        if src_key is not None and (cx, cz) != src_key:
-            dst_key = (cx, cz)
-            by_src = self._spillover_by_dst.setdefault(dst_key, {})
-            src_map = by_src.setdefault(src_key, {})
-            src_map[(ix, iy, iz)] = mat
-            self._spillover_by_src.setdefault(src_key, set()).add(dst_key)
-            if self._overrides and (ix, iy, iz) in self._overrides:
+            src_key = self._generating_chunk
+            if src_key is not None and (cx, cz) != src_key:
+                dst_key = (cx, cz)
+                by_src = self._spillover_by_dst.setdefault(dst_key, {})
+                src_map = by_src.setdefault(src_key, {})
+                src_map[(ix, iy, iz)] = mat
+                self._spillover_by_src.setdefault(src_key, set()).add(dst_key)
+                if self._overrides and (ix, iy, iz) in self._overrides:
+                    return
+                ch = self._ensure_chunk(cx, cz)
+                ch.blocks[(ix, iy, iz)] = mat
+                self._mark_dirty_with_neighbors(ix, iz)
                 return
+
             ch = self._ensure_chunk(cx, cz)
             ch.blocks[(ix, iy, iz)] = mat
-            self._mark_dirty_with_neighbors(ix, iz)
-            return
-
-        ch = self._ensure_chunk(cx, cz)
-        ch.blocks[(ix, iy, iz)] = mat
-        ch.dirty = True
-        ch._grid_dirty = True
-        ch._bounds_dirty = True
-        self._aggregate_dirty = True
+            if src_key is None:
+                self._mark_dirty_with_neighbors(ix, iz)
+            else:
+                ch.dirty = True
+                ch._grid_dirty = True
+                ch._bounds_dirty = True
+                ch._heightmap_dirty = True
+                self._aggregate_dirty = True
 
     def set_block(self, x: int, y: int, z: int, color: tuple[int, int, int] | VoxelMaterial = (56, 189, 248)) -> None:
-        ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
-        mat = color if isinstance(color, VoxelMaterial) else (int(color[0]), int(color[1]), int(color[2]))
-        cs = self.chunk_size
-        cx, cz = ix // cs, iz // cs
-        ch = self._ensure_chunk(cx, cz)
-        ch.blocks[(ix, iy, iz)] = mat
-        ch.modified_by_user = True
-        self._overrides[(ix, iy, iz)] = mat
-        self._mark_dirty_with_neighbors(ix, iz)
+        with self._lock:
+            ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
+            mat = color if isinstance(color, VoxelMaterial) else (int(color[0]), int(color[1]), int(color[2]))
+            cs = self.chunk_size
+            cx, cz = ix // cs, iz // cs
+            ch = self._ensure_chunk(cx, cz)
+            ch.blocks[(ix, iy, iz)] = mat
+            ch.modified_by_user = True
+            self._overrides[(ix, iy, iz)] = mat
+            self._mark_dirty_with_neighbors(ix, iz)
 
     def remove_block(self, x: int, y: int, z: int) -> bool:
-        ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
-        cs = self.chunk_size
-        ch = self.chunks.get((ix // cs, iz // cs))
-        if ch is not None and (ix, iy, iz) in ch.blocks:
-            del ch.blocks[(ix, iy, iz)]
-            ch.modified_by_user = True
-            self._overrides[(ix, iy, iz)] = None
-            self._mark_dirty_with_neighbors(ix, iz)
-            return True
-        return False
+        with self._lock:
+            ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
+            cs = self.chunk_size
+            ch = self.chunks.get((ix // cs, iz // cs))
+            if ch is not None and (ix, iy, iz) in ch.blocks:
+                del ch.blocks[(ix, iy, iz)]
+                ch.modified_by_user = True
+                self._overrides[(ix, iy, iz)] = None
+                self._mark_dirty_with_neighbors(ix, iz)
+                return True
+            return False
 
     def get_block(self, x: int, y: int, z: int) -> tuple[int, int, int] | VoxelMaterial | None:
         ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
@@ -400,11 +470,27 @@ class ChunkedVoxelWorld:
     def has_block(self, x: int, y: int, z: int) -> bool:
         return self.get_block(x, y, z) is not None
 
-    def is_solid(self, x: int, y: int, z: int) -> bool:
+    def is_solid(self, x: int, y: int, z: int, unloaded_solid: bool = False) -> bool:
+        if unloaded_solid and not self.is_loaded(x, z):
+            return True
         mat = self.get_block(x, y, z)
         if mat is None:
             return False
         return bool(mat.solid) if isinstance(mat, VoxelMaterial) else True
+
+    def _ensure_chunk_heightmap(self, ch: Chunk3D) -> None:
+        if not ch._heightmap_dirty:
+            return
+        hmap: dict[tuple[int, int], int] = {}
+        for (bx, by, bz), mat in ch.blocks.items():
+            if isinstance(mat, VoxelMaterial) and not mat.solid:
+                continue
+            col = (bx, bz)
+            prev = hmap.get(col)
+            if prev is None or by > prev:
+                hmap[col] = by
+        ch._col_max_solid_y = hmap
+        ch._heightmap_dirty = False
 
     def get_highest_solid_y(self, x: int, z: int) -> int | None:
         ix, iz = math.floor(x), math.floor(z)
@@ -412,21 +498,24 @@ class ChunkedVoxelWorld:
         ch = self.chunks.get((ix // cs, iz // cs))
         if ch is None:
             return None
-        ys = [
-            by
-            for (bx, by, bz), mat in ch.blocks.items()
-            if bx == ix and bz == iz and (not isinstance(mat, VoxelMaterial) or mat.solid)
-        ]
-        return max(ys) if ys else None
+        if ch._heightmap_dirty:
+            self._ensure_chunk_heightmap(ch)
+        return ch._col_max_solid_y.get((ix, iz))
 
     def clear(self) -> None:
-        self.chunks.clear()
-        self._overrides.clear()
-        self._spillover_by_dst.clear()
-        self._spillover_by_src.clear()
-        self._last_chunk_key = None
-        self._last_chunk = None
-        self._aggregate_dirty = True
+        with self._lock:
+            self.chunks.clear()
+            self._overrides.clear()
+            self._spillover_by_dst.clear()
+            self._spillover_by_src.clear()
+            self._last_chunk_key = None
+            self._last_chunk = None
+            self._mat_by_obj_id.clear()
+            self._mat_by_val.clear()
+            self._mat_by_rgb.clear()
+            self._mats_list = [None]
+            self._mat_tables_dirty = True
+            self._aggregate_dirty = True
 
     def export_overrides(self, material_to_id: Callable[[Any], str | int]) -> list[list[Any]]:
         out: list[list[Any]] = []
@@ -439,77 +528,80 @@ class ChunkedVoxelWorld:
         records: list[list[Any]],
         id_to_material: Callable[[str | int], Any],
     ) -> int:
-        count = 0
-        cs = self.chunk_size
-        for rec in records:
-            if len(rec) < 4:
-                continue
-            bx, by, bz, mat_id = int(rec[0]), int(rec[1]), int(rec[2]), rec[3]
-            if mat_id is None:
-                self._overrides[(bx, by, bz)] = None
-                ch = self.chunks.get((bx // cs, bz // cs))
-                if ch is not None:
-                    ch.blocks.pop((bx, by, bz), None)
-                    ch.modified_by_user = True
-                    self._mark_dirty_with_neighbors(bx, bz)
-            else:
-                mat = id_to_material(mat_id)
-                if mat is None:
+        with self._lock:
+            count = 0
+            cs = self.chunk_size
+            for rec in records:
+                if len(rec) < 4:
                     continue
-                self._overrides[(bx, by, bz)] = mat
-                ch = self.chunks.get((bx // cs, bz // cs))
-                if ch is not None:
-                    ch.blocks[(bx, by, bz)] = mat
-                    ch.modified_by_user = True
-                    self._mark_dirty_with_neighbors(bx, bz)
-            count += 1
-        self._aggregate_dirty = True
-        return count
+                bx, by, bz, mat_id = int(rec[0]), int(rec[1]), int(rec[2]), rec[3]
+                if mat_id is None:
+                    self._overrides[(bx, by, bz)] = None
+                    ch = self.chunks.get((bx // cs, bz // cs))
+                    if ch is not None:
+                        ch.blocks.pop((bx, by, bz), None)
+                        ch.modified_by_user = True
+                        self._mark_dirty_with_neighbors(bx, bz)
+                else:
+                    mat = id_to_material(mat_id)
+                    if mat is None:
+                        continue
+                    self._overrides[(bx, by, bz)] = mat
+                    ch = self.chunks.get((bx // cs, bz // cs))
+                    if ch is not None:
+                        ch.blocks[(bx, by, bz)] = mat
+                        ch.modified_by_user = True
+                        self._mark_dirty_with_neighbors(bx, bz)
+                count += 1
+            self._aggregate_dirty = True
+            return count
 
     def generate_chunk(self, cx: int, cz: int) -> Chunk3D:
-        key = (int(cx), int(cz))
-        existing = self.chunks.get(key)
-        if existing is not None and existing.generated:
-            return existing
-        ch = self._ensure_chunk(cx, cz)
-        ch.generated = True
-        self._clear_spillover_from(key)
-        if self.generator_fn is not None:
-            prev_gen = self._generating_chunk
-            self._generating_chunk = key
-            try:
-                self.generator_fn(cx, cz, self.chunk_size, self)
-            finally:
-                self._generating_chunk = prev_gen
+        with self._lock:
+            key = (int(cx), int(cz))
+            existing = self.chunks.get(key)
+            if existing is not None and existing.generated:
+                return existing
+            ch = self._ensure_chunk(cx, cz)
+            ch.generated = True
+            self._clear_spillover_from(key)
+            if self.generator_fn is not None:
+                prev_gen = self._generating_chunk
+                self._generating_chunk = key
+                try:
+                    self.generator_fn(cx, cz, self.chunk_size, self)
+                finally:
+                    self._generating_chunk = prev_gen
 
-        incoming = self._spillover_by_dst.get(key)
-        if incoming:
-            for src_blocks in incoming.values():
-                ch.blocks.update(src_blocks)
+            incoming = self._spillover_by_dst.get(key)
+            if incoming:
+                for src_blocks in incoming.values():
+                    ch.blocks.update(src_blocks)
 
-        if self._overrides:
-            x0 = cx * self.chunk_size
-            x1 = x0 + self.chunk_size
-            z0 = cz * self.chunk_size
-            z1 = z0 + self.chunk_size
-            for (ox, oy, oz), mat in self._overrides.items():
-                if x0 <= ox < x1 and z0 <= oz < z1:
-                    if mat is None:
-                        ch.blocks.pop((ox, oy, oz), None)
-                    else:
-                        ch.blocks[(ox, oy, oz)] = mat
-                    ch.modified_by_user = True
+            if self._overrides:
+                x0 = cx * self.chunk_size
+                x1 = x0 + self.chunk_size
+                z0 = cz * self.chunk_size
+                z1 = z0 + self.chunk_size
+                for (ox, oy, oz), mat in self._overrides.items():
+                    if x0 <= ox < x1 and z0 <= oz < z1:
+                        if mat is None:
+                            ch.blocks.pop((ox, oy, oz), None)
+                        else:
+                            ch.blocks[(ox, oy, oz)] = mat
+                        ch.modified_by_user = True
 
-        # Only mark neighbor meshes dirty (NOT _grid_dirty!) so neighbor border re-culls take ~0.07ms
-        for dx, dz in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nb = self.chunks.get((cx + dx, cz + dz))
-            if nb is not None:
-                nb.dirty = True
-        ch.dirty = True
-        ch._grid_dirty = True
-        ch._bounds_dirty = True
-        self._aggregate_dirty = True
-        return ch
+            # Only mark neighbor meshes dirty (NOT _grid_dirty!) so neighbor border re-culls take ~0.07ms
+            for dx, dz in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nb = self.chunks.get((cx + dx, cz + dz))
+                if nb is not None:
+                    nb.dirty = True
+            ch.dirty = True
+            ch._grid_dirty = True
+            ch._bounds_dirty = True
+            ch._heightmap_dirty = True
+            self._aggregate_dirty = True
+            return ch
 
     def update_chunks_around(
         self,
@@ -520,51 +612,52 @@ class ChunkedVoxelWorld:
         max_new_per_call: int = 2,
         max_gen_ms: float | None = None,
     ) -> int:
-        pcx = math.floor(float(world_x) / self.chunk_size)
-        pcz = math.floor(float(world_z) / self.chunk_size)
+        with self._lock:
+            pcx = math.floor(float(world_x) / self.chunk_size)
+            pcz = math.floor(float(world_z) / self.chunk_size)
 
-        to_remove = [
-            key
-            for key in self.chunks.keys()
-            if max(abs(key[0] - pcx), abs(key[1] - pcz)) > unload_radius
-        ]
-        if to_remove:
-            for key in to_remove:
-                if key == self._last_chunk_key:
-                    self._last_chunk_key = None
-                    self._last_chunk = None
-                self._clear_spillover_from(key)
-                del self.chunks[key]
-            self._aggregate_dirty = True
+            to_remove = [
+                key
+                for key in self.chunks.keys()
+                if max(abs(key[0] - pcx), abs(key[1] - pcz)) > unload_radius
+            ]
+            if to_remove:
+                for key in to_remove:
+                    if key == self._last_chunk_key:
+                        self._last_chunk_key = None
+                        self._last_chunk = None
+                    self._clear_spillover_from(key)
+                    del self.chunks[key]
+                self._aggregate_dirty = True
 
-        missing: list[tuple[int, int, int]] = []
-        r2 = load_radius * load_radius + 1
-        chunks = self.chunks
-        for dx in range(-load_radius, load_radius + 1):
-            dx2 = dx * dx
-            kx = pcx + dx
-            for dz in range(-load_radius, load_radius + 1):
-                d2 = dx2 + dz * dz
-                if d2 <= r2:
-                    key = (kx, pcz + dz)
-                    existing = chunks.get(key)
-                    if existing is None or not existing.generated:
-                        missing.append((d2, kx, pcz + dz))
-        if not missing:
-            return 0
-        missing.sort(key=lambda item: item[0])
+            missing: list[tuple[int, int, int]] = []
+            r2 = load_radius * load_radius + 1
+            chunks = self.chunks
+            for dx in range(-load_radius, load_radius + 1):
+                dx2 = dx * dx
+                kx = pcx + dx
+                for dz in range(-load_radius, load_radius + 1):
+                    d2 = dx2 + dz * dz
+                    if d2 <= r2:
+                        key = (kx, pcz + dz)
+                        existing = chunks.get(key)
+                        if existing is None or not existing.generated:
+                            missing.append((d2, kx, pcz + dz))
+            if not missing:
+                return 0
+            missing.sort(key=lambda item: item[0])
 
-        limit = max(1, int(max_new_per_call))
-        t_start = time.perf_counter() if max_gen_ms is not None else 0.0
-        budget_s = (float(max_gen_ms) * 0.001) if max_gen_ms is not None else 1e9
+            limit = max(1, int(max_new_per_call))
+            t_start = time.perf_counter() if max_gen_ms is not None else 0.0
+            budget_s = (float(max_gen_ms) * 0.001) if max_gen_ms is not None else 1e9
 
-        created = 0
-        for _, cx, cz in missing[:limit]:
-            self.generate_chunk(cx, cz)
-            created += 1
-            if max_gen_ms is not None and (time.perf_counter() - t_start) >= budget_s:
-                break
-        return created
+            created = 0
+            for _, cx, cz in missing[:limit]:
+                self.generate_chunk(cx, cz)
+                created += 1
+                if max_gen_ms is not None and (time.perf_counter() - t_start) >= budget_s:
+                    break
+            return created
 
     def _run_greedy_2d(self, keys: np.ndarray) -> np.ndarray:
         """Run C99 native or Python fallback 2D greedy rectangle merging. Returns `(K, 5)` int32 `[r, c, h, w, key]`."""
@@ -648,11 +741,12 @@ class ChunkedVoxelWorld:
 
         core = np.zeros((cs, h_span, cs), dtype=np.int16)
         by_obj = self._mat_by_obj_id
+        mats_list = self._mats_list
         reg = self._register_material
 
         for (bx, by, bz), mat in local_blocks.items():
             gid = by_obj.get(id(mat))
-            if gid is None:
+            if gid is None or mats_list[gid] is not mat:
                 gid = reg(mat)
             core[bx - x0, by - min_y, bz - z0] = gid
 
@@ -1091,61 +1185,62 @@ class ChunkedVoxelWorld:
         Optionally caps distant dirty-chunk rebuild time to `rebuild_budget_ms` so streaming
         never causes frame-time spikes (close/empty chunks always rebuild immediately).
         """
-        cam_x = float(cam_pos[0])
-        cam_y = float(cam_pos[1])
-        cam_z = float(cam_pos[2])
+        with self._lock:
+            cam_x = float(cam_pos[0])
+            cam_y = float(cam_pos[1])
+            cam_z = float(cam_pos[2])
 
-        m00, m01, m02 = float(view_mat[0, 0]), float(view_mat[0, 1]), float(view_mat[0, 2])
-        m10, m11, m12 = float(view_mat[1, 0]), float(view_mat[1, 1]), float(view_mat[1, 2])
-        m20, m21, m22 = float(view_mat[2, 0]), float(view_mat[2, 1]), float(view_mat[2, 2])
+            m00, m01, m02 = float(view_mat[0, 0]), float(view_mat[0, 1]), float(view_mat[0, 2])
+            m10, m11, m12 = float(view_mat[1, 0]), float(view_mat[1, 1]), float(view_mat[1, 2])
+            m20, m21, m22 = float(view_mat[2, 0]), float(view_mat[2, 1]), float(view_mat[2, 2])
 
-        tan_hx = half_w / max(1e-5, proj_scale) + 0.14
-        tan_hy = half_h / max(1e-5, proj_scale) + 0.14
-        sec_hx = math.sqrt(1.0 + tan_hx * tan_hx)
-        sec_hy = math.sqrt(1.0 + tan_hy * tan_hy)
+            tan_hx = half_w / max(1e-5, proj_scale) + 0.14
+            tan_hy = half_h / max(1e-5, proj_scale) + 0.14
+            sec_hx = math.sqrt(1.0 + tan_hx * tan_hx)
+            sec_hy = math.sqrt(1.0 + tan_hy * tan_hy)
 
-        candidates: list[tuple[float, Chunk3D]] = []
-        for ch in self.chunks.values():
-            if not ch.blocks:
-                continue
-            if ch._bounds_dirty:
-                self._update_chunk_bounds(ch)
-            dx = ch.cx_f - cam_x
-            dy = ch.cy_f - cam_y
-            dz = ch.cz_f - cam_z
-            cz_v = dx * m02 + dy * m12 + dz * m22
-            r = ch.radius_3d
-            if cz_v + r < near_z or cz_v - r > far_z:
-                continue
-            cx_v = dx * m00 + dy * m10 + dz * m20
-            if abs(cx_v) > cz_v * tan_hx + r * sec_hx:
-                continue
-            cy_v = dx * m01 + dy * m11 + dz * m21
-            if abs(cy_v) > cz_v * tan_hy + r * sec_hy:
-                continue
-            d2 = dx * dx + dy * dy + dz * dz
-            candidates.append((d2, ch))
+            candidates: list[tuple[float, Chunk3D]] = []
+            for ch in self.chunks.values():
+                if not ch.blocks:
+                    continue
+                if ch._bounds_dirty:
+                    self._update_chunk_bounds(ch)
+                dx = ch.cx_f - cam_x
+                dy = ch.cy_f - cam_y
+                dz = ch.cz_f - cam_z
+                cz_v = dx * m02 + dy * m12 + dz * m22
+                r = ch.radius_3d
+                if cz_v + r < near_z or cz_v - r > far_z:
+                    continue
+                cx_v = dx * m00 + dy * m10 + dz * m20
+                if abs(cx_v) > cz_v * tan_hx + r * sec_hx:
+                    continue
+                cy_v = dx * m01 + dy * m11 + dz * m21
+                if abs(cy_v) > cz_v * tan_hy + r * sec_hy:
+                    continue
+                d2 = dx * dx + dy * dy + dz * dz
+                candidates.append((d2, ch))
 
-        candidates.sort(key=lambda item: item[0])
+            candidates.sort(key=lambda item: item[0])
 
-        close_d2 = (self.chunk_size * 2.5) ** 2
-        budget_s = (float(rebuild_budget_ms) * 0.001) if rebuild_budget_ms is not None else 1e9
-        t_start = time.perf_counter() if rebuild_budget_ms is not None else 0.0
-        rebuilt_any = False
+            close_d2 = (self.chunk_size * 2.5) ** 2
+            budget_s = (float(rebuild_budget_ms) * 0.001) if rebuild_budget_ms is not None else 1e9
+            t_start = time.perf_counter() if rebuild_budget_ms is not None else 0.0
+            rebuilt_any = False
 
-        visible: list[Chunk3D] = []
-        for d2, ch in candidates:
-            if ch.dirty:
-                must_build = (rebuild_budget_ms is None) or (d2 <= close_d2) or (len(ch.quads) == 0 and d2 <= close_d2 * 4.0)
-                if must_build or (time.perf_counter() - t_start) < budget_s:
-                    self._rebuild_chunk_mesh(ch, build_textures=False)
-                    rebuilt_any = True
-            if len(ch.quads) > 0:
-                visible.append(ch)
+            visible: list[Chunk3D] = []
+            for d2, ch in candidates:
+                if ch.dirty:
+                    must_build = (rebuild_budget_ms is None) or (d2 <= close_d2) or (len(ch.quads) == 0 and d2 <= close_d2 * 4.0)
+                    if must_build or (time.perf_counter() - t_start) < budget_s:
+                        self._rebuild_chunk_mesh(ch, build_textures=False)
+                        rebuilt_any = True
+                if len(ch.quads) > 0:
+                    visible.append(ch)
 
-        if rebuilt_any or self._mat_tables_dirty:
-            self.atlas.ensure_packed()
-        return visible, self.atlas
+            if rebuilt_any or self._mat_tables_dirty:
+                self.atlas.ensure_packed()
+            return visible, self.atlas
 
     def get_visible_render_data(
         self,
@@ -1158,24 +1253,26 @@ class ChunkedVoxelWorld:
         proj_scale: float,
         include_textures: bool = True,
     ) -> dict[str, Any]:
-        visible_chunks, _ = self.get_visible_chunks(
-            cam_pos, view_mat, near_z, far_z, half_w, half_h, proj_scale, rebuild_budget_ms=None
-        )
-        return self._aggregate_chunks(visible_chunks, include_textures=include_textures)
+        with self._lock:
+            visible_chunks, _ = self.get_visible_chunks(
+                cam_pos, view_mat, near_z, far_z, half_w, half_h, proj_scale, rebuild_budget_ms=None
+            )
+            return self._aggregate_chunks(visible_chunks, include_textures=include_textures)
 
     def get_culled_render_data(self) -> dict[str, Any]:
-        any_rebuilt = False
-        for ch in self.chunks.values():
-            if ch.dirty:
-                self._rebuild_chunk_mesh(ch, build_textures=True)
-                any_rebuilt = True
+        with self._lock:
+            any_rebuilt = False
+            for ch in self.chunks.values():
+                if ch.dirty:
+                    self._rebuild_chunk_mesh(ch, build_textures=True)
+                    any_rebuilt = True
 
-        if not self._aggregate_dirty and not any_rebuilt and self._cached_render_data:
+            if not self._aggregate_dirty and not any_rebuilt and self._cached_render_data:
+                return self._cached_render_data
+
+            self._cached_render_data = self._aggregate_chunks(list(self.chunks.values()), include_textures=True)
+            self._aggregate_dirty = False
             return self._cached_render_data
-
-        self._cached_render_data = self._aggregate_chunks(list(self.chunks.values()), include_textures=True)
-        self._aggregate_dirty = False
-        return self._cached_render_data
 
     def get_culled_quads(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         data = self.get_culled_render_data()

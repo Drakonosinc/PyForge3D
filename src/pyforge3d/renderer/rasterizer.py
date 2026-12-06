@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import numpy as np
 import pygame
 from ..textures.texture2d import Texture2D
@@ -134,23 +135,33 @@ class SoftwareTexturedRasterizer:
         Return a cached `(H, W, 3) uint8` version of `texture.rgb` pre-lit with `shade` and blended with `fog`.
         Quantizes shade & fog into smooth 1/20 steps so 16x16 texels are shaded once instead of per screen pixel.
         """
-        if fog_color is not None and fog_factor > 1e-3:
+        if fog_color is not None and math.isfinite(fog_factor) and fog_factor > 1e-3:
             fk = (int(fog_color[0]) >> 2, int(fog_color[1]) >> 2, int(fog_color[2]) >> 2)
             if fk != self._shade_cache_fog_key:
                 self._shade_cache.clear()
                 self._shade_cache_fog_key = fk
-            fb = int(fog_factor * 20.0 + 0.5)
+            fb = int(min(1.0, max(0.0, float(fog_factor))) * 20.0 + 0.5)
         else:
             fb = 0
         if isinstance(shade, (tuple, list)):
             sr_f, sg_f, sb_f = float(shade[0]), float(shade[1]), float(shade[2])
         else:
             sr_f = sg_f = sb_f = float(shade)
+        if not math.isfinite(sr_f):
+            sr_f = 1.0
+        if not math.isfinite(sg_f):
+            sg_f = 1.0
+        if not math.isfinite(sb_f):
+            sb_f = 1.0
+        sr_f = max(0.0, min(10.0, sr_f))
+        sg_f = max(0.0, min(10.0, sg_f))
+        sb_f = max(0.0, min(10.0, sb_f))
         sbr = int(sr_f * 24.0 + 0.5)
         sbg = int(sg_f * 24.0 + 0.5)
         sbb = int(sb_f * 24.0 + 0.5)
+        tex_uid = getattr(texture, "_uid", id(texture))
         tex_ver = getattr(texture, "_version", 0)
-        key = (id(texture), tex_ver, sbr, sbg, sbb, fb)
+        key = (tex_uid, tex_ver, sbr, sbg, sbb, fb)
         cached = self._shade_cache.get(key)
         if cached is not None:
             return cached
@@ -189,24 +200,32 @@ class SoftwareTexturedRasterizer:
         if n < 3:
             return
 
-        # Fast bounding box & plane basis selection (pick first 3 vertices with non-zero area)
+        # Fast bounding box & finiteness check
         p0 = screen_pts_invz[0]
-        x0, y0, iz0 = p0
+        x0, y0, iz0 = float(p0[0]), float(p0[1]), float(p0[2])
+        if not (math.isfinite(x0) and math.isfinite(y0) and math.isfinite(iz0) and iz0 > 0.0):
+            return
         min_xf = max_xf = x0
         min_yf = max_yf = y0
         max_iz = iz0
         for idx in range(1, n):
             px, py, piz = screen_pts_invz[idx]
-            if px < min_xf:
-                min_xf = px
-            elif px > max_xf:
-                max_xf = px
-            if py < min_yf:
-                min_yf = py
-            elif py > max_yf:
-                max_yf = py
-            if piz > max_iz:
-                max_iz = piz
+            px_f, py_f, piz_f = float(px), float(py), float(piz)
+            if not (math.isfinite(px_f) and math.isfinite(py_f) and math.isfinite(piz_f) and piz_f > 0.0):
+                return
+            if px_f < min_xf:
+                min_xf = px_f
+            elif px_f > max_xf:
+                max_xf = px_f
+            if py_f < min_yf:
+                min_yf = py_f
+            elif py_f > max_yf:
+                max_yf = py_f
+            if piz_f > max_iz:
+                max_iz = piz_f
+
+        if max_xf < 0.0 or min_xf >= self.width or max_yf < 0.0 or min_yf >= self.height:
+            return
 
         min_x = 0 if min_xf < 0.0 else int(min_xf)
         max_x = self.width - 1 if max_xf >= self.width else int(max_xf)
@@ -335,11 +354,11 @@ class SoftwareTexturedRasterizer:
 
         c_slice = self.color_buf[min_y : max_y + 1, min_x : max_x + 1]
 
-        # Solid-color fast path (untextured, distant LOD, or tiny <=4px face)
+        # Solid-color fast path (untextured, distant LOD, or tiny <=3px face)
         use_tex = (
             texture is not None
             and (canonical_uv or uvs is not None)
-            and (bw > 4 or bh > 4 or texture.has_cutout)
+            and (bw > 3 or bh > 3 or texture.has_cutout)
         )
         if not use_tex:
             if alpha < 255:
@@ -492,6 +511,11 @@ class SoftwareTexturedRasterizer:
         """Draw a Z-tested 3D line segment `(x, y, inv_z)` into `color_buf` using Liang-Barsky clipping."""
         x0, y0, iz0 = float(p0[0]), float(p0[1]), float(p0[2])
         x1, y1, iz1 = float(p1[0]), float(p1[1]), float(p1[2])
+        if not (
+            math.isfinite(x0) and math.isfinite(y0) and math.isfinite(iz0)
+            and math.isfinite(x1) and math.isfinite(y1) and math.isfinite(iz1)
+        ):
+            return
         dx = x1 - x0
         dy = y1 - y0
         diz = iz1 - iz0
