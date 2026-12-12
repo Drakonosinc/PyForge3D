@@ -34,7 +34,7 @@ class TextureAtlas:
         """Return integer texture ID for `texture` (`-1` if `None`), packing it once if new."""
         if texture is None:
             return -1
-        key = id(texture)
+        key = getattr(texture, "_uid", id(texture))
         tid = self._id_by_obj.get(key)
         if tid is not None:
             return tid
@@ -71,7 +71,7 @@ class TextureAtlas:
         Update a registered `Texture2D` in-place inside the packed atlas (ideal for animated
         liquids, torches, screens, or live procedural textures with zero chunk rebuilds!).
         """
-        tid = self._id_by_obj.get(id(target))
+        tid = self._id_by_obj.get(getattr(target, "_uid", id(target)))
         if isinstance(source, Texture2D):
             src_rgb = source.rgb
             src_alp = source.alpha

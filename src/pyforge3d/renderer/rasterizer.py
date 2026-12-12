@@ -259,7 +259,7 @@ class SoftwareTexturedRasterizer:
         bh = max_y - min_y + 1
 
         # Early-Z rejection for opaque faces (opaque faces are sorted front-to-back!)
-        if bw * bh >= 16 and max_iz <= float(z_slice.min()):
+        if bw * bh >= 16 and max_iz <= float(np.min(z_slice)):
             return
 
         xs_1d = self._xs[min_x : max_x + 1]
@@ -360,11 +360,22 @@ class SoftwareTexturedRasterizer:
             and (canonical_uv or uvs is not None)
             and (bw > 3 or bh > 3 or texture.has_cutout)
         )
+        if use_tex:
+            tu_chk, tv_chk = float(uv_scale[0]), float(uv_scale[1])
+            if not (math.isfinite(tu_chk) and math.isfinite(tv_chk)):
+                use_tex = False
+            elif not canonical_uv and uvs is not None:
+                if len(uvs) < n or any(not (math.isfinite(float(u[0])) and math.isfinite(float(u[1]))) for u in uvs[:n]):
+                    use_tex = False
         if not use_tex:
             if alpha < 255:
                 a = alpha / 255.0
                 dst = c_slice[vis].astype(np.float32)
-                c_slice[vis] = (dst * (1.0 - a) + np.array(solid_color, dtype=np.float32) * a).astype(np.uint8)
+                c_slice[vis] = np.clip(
+                    dst * (1.0 - a) + np.array(solid_color, dtype=np.float32) * a + 0.5,
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
             else:
                 c_slice[vis] = solid_color
                 z_slice[vis] = inv_z[vis]
@@ -372,8 +383,8 @@ class SoftwareTexturedRasterizer:
 
         assert texture is not None
         vy, vx = np.nonzero(vis)
-        px = xs_1d[vx]
-        py = ys_1d[vy]
+        px_v = xs_1d[vx]
+        py_v = ys_1d[vy]
         iz_v = inv_z[vy, vx]
         inv_iz = 1.0 / iz_v
 
@@ -382,34 +393,35 @@ class SoftwareTexturedRasterizer:
         tu, tv = float(uv_scale[0]), float(uv_scale[1])
         if canonical_uv and i1 == 1 and i2 == 2:
             # Canonical quad UV scaled by (tu, tv) for greedy-meshed texture tiling
-            u_over_z = (a2 * iz2 * tu) * px + (b2 * iz2 * tu) * py + (c2 * iz2 * tu)
-            v_over_z = (a0 * iz0 * tv) * px + (b0 * iz0 * tv) * py + (c0 * iz0 * tv)
-            max_tx = max(tw - 1, int(round(tw * tu)) - 1)
-            max_ty = max(th - 1, int(round(th * tv)) - 1)
+            u_over_z = (a2 * iz2 * tu) * px_v + (b2 * iz2 * tu) * py_v + (c2 * iz2 * tu)
+            v_over_z = (a0 * iz0 * tv) * px_v + (b0 * iz0 * tv) * py_v + (c0 * iz0 * tv)
+            max_tx = min(16777215, max(tw - 1, int(round(tw * max(1.0, tu))) - 1))
+            max_ty = min(16777215, max(th - 1, int(round(th * max(1.0, tv))) - 1))
         else:
-            assert uvs is not None
-            u0, v0 = uvs[0]
-            u1, v1 = uvs[i1]
-            u2, v2 = uvs[i2]
+            active_uvs = (
+                [(0.0, tv), (0.0, 0.0), (tu, 0.0), (tu, tv)]
+                if canonical_uv and n == 4
+                else uvs
+            )
+            assert active_uvs is not None
+            u0, v0 = active_uvs[0]
+            u1, v1 = active_uvs[i1]
+            u2, v2 = active_uvs[i2]
             u0z, u1z, u2z = u0 * iz0, u1 * iz1, u2 * iz2
             v0z, v1z, v2z = v0 * iz0, v1 * iz1, v2 * iz2
-            u_over_z = (a0 * u0z + a1 * u1z + a2 * u2z) * px + (b0 * u0z + b1 * u1z + b2 * u2z) * py + (
+            u_over_z = (a0 * u0z + a1 * u1z + a2 * u2z) * px_v + (b0 * u0z + b1 * u1z + b2 * u2z) * py_v + (
                 c0 * u0z + c1 * u1z + c2 * u2z
             )
-            v_over_z = (a0 * v0z + a1 * v1z + a2 * v2z) * px + (b0 * v0z + b1 * v1z + b2 * v2z) * py + (
+            v_over_z = (a0 * v0z + a1 * v1z + a2 * v2z) * px_v + (b0 * v0z + b1 * v1z + b2 * v2z) * py_v + (
                 c0 * v0z + c1 * v1z + c2 * v2z
             )
-            u_hi = max(u[0] for u in uvs)
-            v_hi = max(u[1] for u in uvs)
-            max_tx = max(tw - 1, int(tw * max(1.0, float(np.ceil(u_hi)))) - 1)
-            max_ty = max(th - 1, int(th * max(1.0, float(np.ceil(v_hi)))) - 1)
+            u_hi = max(u[0] for u in active_uvs)
+            v_hi = max(u[1] for u in active_uvs)
+            max_tx = min(16777215, max(tw - 1, int(tw * max(1.0, float(np.ceil(u_hi)))) - 1))
+            max_ty = min(16777215, max(th - 1, int(th * max(1.0, float(np.ceil(v_hi)))) - 1))
 
-        tx = (u_over_z * (inv_iz * tw)).astype(np.int32)
-        ty = (v_over_z * (inv_iz * th)).astype(np.int32)
-        np.maximum(tx, 0, out=tx)
-        np.minimum(tx, max_tx, out=tx)
-        np.maximum(ty, 0, out=ty)
-        np.minimum(ty, max_ty, out=ty)
+        tx = np.clip(u_over_z * (inv_iz * tw), 0.0, float(max_tx)).astype(np.int32)
+        ty = np.clip(v_over_z * (inv_iz * th), 0.0, float(max_ty)).astype(np.int32)
         if max_tx >= tw:
             tx %= tw
         if max_ty >= th:

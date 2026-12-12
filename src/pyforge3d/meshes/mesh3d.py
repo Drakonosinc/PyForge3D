@@ -43,23 +43,27 @@ class Mesh3D:
         self._vertices: np.ndarray = np.empty((0, 3), dtype=np.float32)
         self._local_radius: float = 0.0
         self._local_max_abs: tuple[float, float, float] = (0.0, 0.0, 0.0)
-        self.vertices = vertices  # type: ignore[assignment]
+        self._set_vertices(vertices)
 
         self.faces: list[tuple[int, ...]] = [tuple(int(idx) for idx in f) for f in faces if len(f) >= 3]
         num_faces = len(self.faces)
 
-        if (
+        if num_faces == 0:
+            self.face_colors = np.empty((0, 3), dtype=np.float32)
+        elif (
             isinstance(face_colors, (tuple, list))
             and len(face_colors) == 3
-            and all(isinstance(c, (int, float)) for c in face_colors)
+            and isinstance(face_colors[0], (int, float))
+            and isinstance(face_colors[1], (int, float))
+            and isinstance(face_colors[2], (int, float))
         ):
             rgb = (int(face_colors[0]), int(face_colors[1]), int(face_colors[2]))
             self.face_colors = np.tile(np.array(rgb, dtype=np.float32), (num_faces, 1))
         else:
-            colors_list = [
-                (int(c[0]), int(c[1]), int(c[2]))
-                for c in face_colors  # type: ignore[union-attr]
-            ]
+            colors_list: list[tuple[int, int, int]] = []
+            for item in face_colors:
+                if isinstance(item, (tuple, list, np.ndarray)) and len(item) >= 3:
+                    colors_list.append((int(item[0]), int(item[1]), int(item[2])))
             if len(colors_list) < num_faces:
                 default_c = colors_list[-1] if colors_list else (56, 189, 248)
                 colors_list.extend([default_c] * (num_faces - len(colors_list)))
@@ -103,17 +107,20 @@ class Mesh3D:
                 for i in range(num_faces)
             ]
 
+    def _set_vertices(self, value: np.ndarray | Sequence[Sequence[float]]) -> None:
+        arr = np.asarray(value, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != 3:
+            raise ValueError("Mesh3D vertices must have shape (N, 3).")
+        self._vertices = arr
+        self.update_bounds()
+
     @property
     def vertices(self) -> np.ndarray:
         return self._vertices
 
     @vertices.setter
     def vertices(self, value: np.ndarray | Sequence[Sequence[float]]) -> None:
-        arr = np.asarray(value, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[1] != 3:
-            raise ValueError("Mesh3D vertices must have shape (N, 3).")
-        self._vertices = arr
-        self.update_bounds()
+        self._set_vertices(value)
 
     def update_bounds(self) -> None:
         """Recompute cached local bounding sphere radius and axis-aligned extents."""
@@ -270,8 +277,8 @@ def _parse_mtl_file(mtl_path: str) -> dict[str, tuple[tuple[int, int, int] | Non
 
     with open(mtl_path, "r", encoding="utf-8-sig", errors="replace") as f:
         for raw_line in f:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
                 continue
             parts = line.split()
             key = parts[0].lower()
@@ -289,6 +296,11 @@ def _parse_mtl_file(mtl_path: str) -> dict[str, tuple[tuple[int, int, int] | Non
             elif key == "map_kd" and len(parts) >= 2 and cur_name is not None:
                 tex_rel = line[len(parts[0]) :].strip()
                 tex_path = tex_rel if os.path.isabs(tex_rel) else os.path.join(mtl_dir, tex_rel)
+                if not os.path.isfile(tex_path) and len(parts) > 2:
+                    alt_rel = parts[-1]
+                    alt_path = alt_rel if os.path.isabs(alt_rel) else os.path.join(mtl_dir, alt_rel)
+                    if os.path.isfile(alt_path):
+                        tex_path = alt_path
                 if os.path.isfile(tex_path):
                     try:
                         cur_tex = Texture2D.from_file(tex_path)
@@ -337,16 +349,21 @@ class OBJLoader:
         any_mtl_data = False
 
         for line_no, raw_line in enumerate(text.splitlines(), start=1):
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
                 continue
             parts = line.split()
             prefix = parts[0].lower()
             if prefix == "v" and len(parts) >= 4:
-                vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
+                vx, vy, vz = float(parts[1]), float(parts[2]), float(parts[3])
+                if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+                    raise ValueError(f"Non-finite OBJ vertex coordinate on line {line_no}.")
+                vertices.append((vx, vy, vz))
             elif prefix == "vt" and len(parts) >= 3:
                 u = float(parts[1])
                 v = 1.0 - float(parts[2])
+                if not (math.isfinite(u) and math.isfinite(v)):
+                    raise ValueError(f"Non-finite OBJ texcoord on line {line_no}.")
                 uvs.append((u, v))
             elif prefix == "mtllib" and len(parts) >= 2 and base_dir is not None:
                 mtl_rel = line[len(parts[0]) :].strip()
@@ -377,17 +394,22 @@ class OBJLoader:
                     else:
                         uv_indices.append(None)
 
+                poly_entries: list[tuple[tuple[int, ...], tuple[int | None, ...]]]
                 if triangulate and len(v_indices) > 3:
-                    poly_entries = _triangulate_polygon(vertices, v_indices, uv_indices)
+                    poly_entries = list(_triangulate_polygon(vertices, v_indices, uv_indices))
                 else:
-                    poly_entries = [(tuple(v_indices), tuple(uv_indices))]  # type: ignore[list-item]
+                    poly_entries = [(tuple(v_indices), tuple(uv_indices))]
 
                 for f_v, f_uv in poly_entries:
                     faces.append(f_v)
                     face_colors.append(active_color)
                     face_textures.append(active_tex)
-                    if all(ui is not None for ui in f_uv):
-                        face_uvs.append(np.array([uvs[ui] for ui in f_uv], dtype=np.float32))  # type: ignore[index]
+                    resolved_uvs: list[tuple[float, float]] = []
+                    for ui in f_uv:
+                        if ui is not None:
+                            resolved_uvs.append(uvs[ui])
+                    if len(resolved_uvs) == len(f_uv):
+                        face_uvs.append(np.array(resolved_uvs, dtype=np.float32))
                         any_mtl_data = True
                     else:
                         face_uvs.append(None)
@@ -421,6 +443,15 @@ class OBJLoader:
                     position=position,
                     scale=scale,
                     base_dir=os.path.dirname(os.path.abspath(fs_path)),
+                )
+        if "\n" not in path_or_text and os.path.isfile(path_or_text):
+            with open(path_or_text, "r", encoding="utf-8-sig") as f:
+                return cls.parse_obj_text(
+                    f.read(),
+                    color=color,
+                    position=position,
+                    scale=scale,
+                    base_dir=os.path.dirname(os.path.abspath(path_or_text)),
                 )
         if "\n" in path_or_text or path_or_text.lstrip("\ufeff \t").startswith(("v ", "#", "mtllib ", "o ", "g ")):
             return cls.parse_obj_text(path_or_text, color=color, position=position, scale=scale)

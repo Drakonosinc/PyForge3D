@@ -57,9 +57,15 @@ jobs:
         env:
           SDL_VIDEODRIVER: dummy
         run: |
-          env PATH="$PWD/.venv_noc/bin:/bin" \
+          env PATH="$PWD/.venv_noc/bin" sh -c '
+            if command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1 || command -v cc >/dev/null 2>&1; then
+              echo "Unexpected C compiler on PATH"
+              exit 1
+            fi
+          '
+          env PATH="$PWD/.venv_noc/bin" \
             .venv_noc/bin/python -c "import pyforge3d; assert not pyforge3d.HAS_NATIVE_RASTERIZER"
-          env PATH="$PWD/.venv_noc/bin:/bin" \
+          env PATH="$PWD/.venv_noc/bin" \
             .venv_noc/bin/python -m unittest discover -s tests -v
 
   sanitizers:
@@ -79,7 +85,7 @@ jobs:
 
       - name: Compile C99 engine with ASan + UBSan + strict warnings
         run: |
-          gcc -O1 -g -Wall -Wextra -Werror \
+          gcc -O1 -g -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion \
             -fsanitize=address,undefined -fno-omit-frame-pointer \
             -shared -fPIC -pthread \
             src/pyforge3d/renderer/_native_rasterizer.c \
@@ -88,25 +94,13 @@ jobs:
       - name: Run sanitizer smoke & fuzz test
         env:
           SDL_VIDEODRIVER: dummy
+          PYFORGE3D_NATIVE_LIB: /tmp/libpf3d_san.so
           ASAN_OPTIONS: "detect_leaks=0"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
           ASAN_LIB=$(gcc -print-file-name=libasan.so)
-          LD_PRELOAD="$ASAN_LIB" python - <<'PY'
-          import ctypes, numpy as np, pygame
-          from pyforge3d.renderer import native_bridge
-          lib = native_bridge._try_load("/tmp/libpf3d_san.so")
-          assert lib is not None
-          native_bridge.NATIVE_LIB = lib
-          native_bridge.HAS_NATIVE_RASTERIZER = True
-          import pyforge3d.renderer.renderer3d as r3d
-          r3d.NATIVE_LIB = lib
-          r3d.HAS_NATIVE_RASTERIZER = True
-          import unittest
-          suite = unittest.defaultTestLoader.discover("tests")
-          res = unittest.TextTestRunner(verbosity=2).run(suite)
-          assert res.wasSuccessful()
-          PY
+          LD_PRELOAD="$ASAN_LIB" python -c "import pyforge3d; assert pyforge3d.HAS_NATIVE_RASTERIZER"
+          LD_PRELOAD="$ASAN_LIB" python -m unittest discover -s tests -v
 
   lint-and-types:
     runs-on: ubuntu-latest

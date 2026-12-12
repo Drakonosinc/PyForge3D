@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 import numpy as np
 import pygame
 from ..math.transforms import Matrix4
@@ -234,13 +235,16 @@ class FirstPersonController:
     def look(
         self,
         dt: float,
-        keys=None,
+        keys: Any = None,
         key_turn_left: int | None = None,
         key_turn_right: int | None = None,
         key_look_up: int | None = None,
         key_look_down: int | None = None,
     ) -> tuple[float, float]:
         """Apply keyboard look rotation from arrow/configured keys and return `(delta_yaw, delta_pitch)`."""
+        dt_f = float(dt)
+        if not math.isfinite(dt_f):
+            return (0.0, 0.0)
         if keys is None:
             keys = pygame.key.get_pressed()
         k_tl = self.key_turn_left if key_turn_left is None else key_turn_left
@@ -250,8 +254,8 @@ class FirstPersonController:
 
         yaw_input = float(bool(keys[k_tr])) - float(bool(keys[k_tl]))
         pitch_input = float(bool(keys[k_lu])) - float(bool(keys[k_ld]))
-        dyaw = yaw_input * self.turn_speed * dt
-        dpitch = pitch_input * self.turn_speed * dt
+        dyaw = yaw_input * self.turn_speed * dt_f
+        dpitch = pitch_input * self.turn_speed * dt_f
         if dyaw != 0.0 or dpitch != 0.0:
             self.rotate(dyaw, dpitch)
         return (dyaw, dpitch)
@@ -259,7 +263,7 @@ class FirstPersonController:
     def get_desired_velocity(
         self,
         dt: float = 0.0,
-        keys=None,
+        keys: Any = None,
         key_forward: int | None = None,
         key_backward: int | None = None,
         key_left: int | None = None,
@@ -297,16 +301,19 @@ class FirstPersonController:
             float(move_vec[2] * self.move_speed),
         )
 
-    def update(self, dt: float, keys=None, fly_mode: bool = True) -> np.ndarray:
+    def update(self, dt: float, keys: Any = None, fly_mode: bool = True) -> np.ndarray:
         """
         Process keyboard input (WASD for movement, Arrow keys for camera rotation, Space/LShift for vertical).
         Returns the world-space displacement vector applied to the camera.
         """
+        dt_f = float(dt)
+        if not math.isfinite(dt_f):
+            return np.zeros(3, dtype=np.float32)
         if keys is None:
             keys = pygame.key.get_pressed()
-        self.look(dt, keys=keys)
-        vx, vy, vz = self.get_desired_velocity(dt, keys=keys)
-        displacement = np.array([vx * dt, (vy * dt) if fly_mode else 0.0, vz * dt], dtype=np.float32)
+        self.look(dt_f, keys=keys)
+        vx, vy, vz = self.get_desired_velocity(dt_f, keys=keys)
+        displacement = np.array([vx * dt_f, (vy * dt_f) if fly_mode else 0.0, vz * dt_f], dtype=np.float32)
         self.camera.position = self.camera.position + displacement
         return displacement
 

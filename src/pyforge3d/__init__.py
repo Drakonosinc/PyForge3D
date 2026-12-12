@@ -1,8 +1,5 @@
 """PyForge3D: High-Performance Dual-Backend (C99 Native + Vectorized NumPy) 3D Software Renderer, Textured Z-Buffer, Chunked Voxel Engine & Physics for Pygame."""
 
-__version__ = "1.6.0"
-__author__ = "Drakonosinc"
-
 from .camera import Camera3D, FirstPersonController, OrbitCamera
 from .lighting import DirectionalLight, Fog3D, PointLight, SkyDome3D
 from .math import (
@@ -26,6 +23,9 @@ from .renderer import (
 )
 from .textures import Texture2D, TextureAtlas
 from .voxels import Chunk3D, ChunkedVoxelWorld, VoxelHit, VoxelMaterial, VoxelWorld
+
+__version__ = "1.6.0"
+__author__ = "Drakonosinc"
 
 __all__ = [
     "__version__",

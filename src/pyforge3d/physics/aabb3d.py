@@ -1,9 +1,16 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+import math
+from typing import Protocol
 import numpy as np
-from ..voxels.voxel_world import VoxelWorld
+
+
+class _VoxelWorldLike(Protocol):
+    @property
+    def blocks(self) -> object: ...
+
+    def is_solid(self, x: int, y: int, z: int) -> bool: ...
 
 
 @dataclass
@@ -120,7 +127,7 @@ class VoxelPhysicsBody:
         """Return True if placing a block at (bx, by, bz) would intersect this physics body."""
         return self.aabb.intersects_voxel(int(bx), int(by), int(bz))
 
-    def _colliding_bounds(self, world: VoxelWorld) -> tuple[int, int, int, int, int, int] | None:
+    def _colliding_bounds(self, world: _VoxelWorldLike) -> tuple[int, int, int, int, int, int] | None:
         eps = 1e-4
         x0 = math.floor(self.aabb.min_x + eps)
         x1 = math.floor(self.aabb.max_x - eps)
@@ -140,7 +147,7 @@ class VoxelPhysicsBody:
         for bx in range(x0, x1 + 1):
             for by in range(y0, y1 + 1):
                 for bz in range(z0, z1 + 1):
-                    solid = is_solid_fn(bx, by, bz) if is_solid_fn is not None else ((bx, by, bz) in world.blocks)
+                    solid = is_solid_fn(bx, by, bz) if is_solid_fn is not None else ((bx, by, bz) in world.blocks)  # type: ignore[operator]
                     if solid:
                         hit = True
                         if bx < min_bx:
@@ -159,7 +166,7 @@ class VoxelPhysicsBody:
             return None
         return (min_bx, max_bx, min_by, max_by, min_bz, max_bz)
 
-    def _overlaps_unloaded_chunk(self, world: VoxelWorld) -> bool:
+    def _overlaps_unloaded_chunk(self, world: _VoxelWorldLike) -> bool:
         is_loaded_fn = getattr(world, "is_loaded", None)
         if is_loaded_fn is None:
             return False
@@ -174,12 +181,17 @@ class VoxelPhysicsBody:
                     return True
         return False
 
-    def _collides_with_world(self, world: VoxelWorld) -> bool:
+    def _collides_with_world(self, world: _VoxelWorldLike) -> bool:
         return self._colliding_bounds(world) is not None
 
-    def step(self, world: VoxelWorld, dt: float, move_x: float = 0.0, move_z: float = 0.0) -> tuple[float, float, float]:
+    def step(self, world: _VoxelWorldLike, dt: float, move_x: float = 0.0, move_z: float = 0.0) -> tuple[float, float, float]:
         """Advance physics by dt seconds with substepping, flush voxel snapping, and per-axis collision resolution."""
-        dt = max(0.0, min(0.1, float(dt)))
+        dt_f = float(dt)
+        mx = float(move_x)
+        mz = float(move_z)
+        if not (math.isfinite(dt_f) and math.isfinite(mx) and math.isfinite(mz)):
+            return self.position
+        dt = max(0.0, min(0.1, dt_f))
         if dt == 0.0:
             return self.position
 
@@ -192,8 +204,6 @@ class VoxelPhysicsBody:
         half_w = self.aabb.width * 0.5
         half_h = self.aabb.height * 0.5
         half_d = self.aabb.depth * 0.5
-        mx = float(move_x)
-        mz = float(move_z)
         max_v = max(abs(mx), abs(mz), min(self.max_fall_speed, abs(self.vy) + self.gravity * dt))
         n_sub = max(1, int(math.ceil((max_v * dt) / 0.4)))
         sub_dt = dt / n_sub

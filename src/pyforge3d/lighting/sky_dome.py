@@ -2,11 +2,22 @@ from __future__ import annotations
 
 import math
 import random
+from typing import Any, TypedDict
 import numpy as np
 import pygame
 from ..camera.camera3d import Camera3D
 from ..math.transforms import clip_polygon_near_plane, normalize_vectors
 from .lights import DirectionalLight, Fog3D
+
+
+class AtmospherePalette(TypedDict):
+    zenith: tuple[int, int, int]
+    horizon: tuple[int, int, int]
+    ground: tuple[int, int, int]
+    fog: tuple[int, int, int]
+    cloud: tuple[int, int, int]
+    day_factor: float
+    night_factor: float
 
 
 def _lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
@@ -56,7 +67,7 @@ class SkyDome3D:
             cd = rng.uniform(3.0, 7.5)
             self._clouds.append((cx, cz, cw, cd))
 
-        self._sky_cache_key = None
+        self._sky_cache_key: tuple[Any, ...] | None = None
         self._sky_cache_surf: pygame.Surface | None = None
         self._cloud_surf_size: tuple[int, int] | None = None
         self._cloud_surf: pygame.Surface | None = None
@@ -74,7 +85,7 @@ class SkyDome3D:
         angle = self.time_of_day * math.tau
         return normalize_vectors(np.array([math.cos(angle), math.sin(angle), 0.28], dtype=np.float32))
 
-    def get_atmosphere_palette(self) -> dict[str, tuple[int, int, int] | float]:
+    def get_atmosphere_palette(self) -> AtmospherePalette:
         """Return current zenith, horizon, ground, cloud, fog colors, and daylight factor [0..1]."""
         sun_y = math.sin(self.time_of_day * math.tau)  # +1 at noon, -1 at midnight
         day_t = max(0.0, min(1.0, (sun_y + 0.15) / 0.85))
@@ -104,7 +115,7 @@ class SkyDome3D:
             "night_factor": max(0.0, min(1.0, (-sun_y - 0.05) / 0.55)),
         }
 
-    def sync_lighting(self, light: DirectionalLight, fog: Fog3D | None = None) -> dict:
+    def sync_lighting(self, light: DirectionalLight, fog: Fog3D | None = None) -> AtmospherePalette:
         """Synchronize a DirectionalLight and Fog3D to the current sky time of day."""
         pal = self.get_atmosphere_palette()
         sun_dir = self.get_sun_direction()
@@ -178,7 +189,7 @@ class SkyDome3D:
                         t = max(0.0, min(1.0, (y - h_rel) / max(1.0, h * 0.45)))
                         c = _lerp_rgb(horizon, ground, t)
                     pygame.draw.rect(grad, c, (0, y, diag, step))
-                rot = pygame.transform.rotate(grad, math.degrees(roll_rad))
+                rot = pygame.transform.rotate(grad, -math.degrees(roll_rad))
                 surf = pygame.Surface((w, h))
                 rw_r, rh_r = rot.get_size()
                 surf.blit(rot, ((w - rw_r) // 2, (h - rh_r) // 2))
@@ -261,13 +272,14 @@ class SkyDome3D:
             c2y = x1 * m01 + my1 + z1 * m21
             c3y = x0 * m01 + my1 + z1 * m21
 
+            pts: list[tuple[int, int]]
             if min(c0z, c1z, c2z, c3z) >= near_z:
-                pts = (
+                pts = [
                     (int(half_w + (c0x / c0z) * scale), int(half_h - (c0y / c0z) * scale)),
                     (int(half_w + (c1x / c1z) * scale), int(half_h - (c1y / c1z) * scale)),
                     (int(half_w + (c2x / c2z) * scale), int(half_h - (c2y / c2z) * scale)),
                     (int(half_w + (c3x / c3z) * scale), int(half_h - (c3y / c3z) * scale)),
-                )
+                ]
             else:
                 quad_c = np.array(
                     ((c0x, c0y, c0z), (c1x, c1y, c1z), (c2x, c2y, c2z), (c3x, c3y, c3z)),

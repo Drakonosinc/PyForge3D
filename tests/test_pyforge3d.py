@@ -166,6 +166,14 @@ class TestPyForge3D(unittest.TestCase):
         self.assertEqual(hit.adjacent_pos, (1, 1, -1))
 
     def test_05_aabb_physics_and_voxel_collisions(self) -> None:
+        box_a = AABB3D(x=1.5, y=1.5, z=1.5, width=0.8, height=1.8, depth=0.8)
+        box_b = AABB3D(x=1.8, y=1.5, z=1.5, width=0.8, height=1.8, depth=0.8)
+        box_far = AABB3D(x=5.0, y=1.5, z=1.5, width=0.8, height=1.8, depth=0.8)
+        self.assertTrue(box_a.intersects(box_b))
+        self.assertFalse(box_a.intersects(box_far))
+        self.assertTrue(box_a.intersects_voxel(1, 1, 1))
+        self.assertFalse(box_a.intersects_voxel(4, 1, 1))
+
         world = VoxelWorld()
         world.generate_flat_terrain(width=6, depth=6, y_level=0)
         body = VoxelPhysicsBody(position=(2.5, 2.2, 2.5), height=1.6)
@@ -1097,6 +1105,7 @@ class TestPyForge3D(unittest.TestCase):
                         1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 200, 100, 50, 255,
                         dummy_rgb.ctypes.data, dummy_alp.ctypes.data,
                         dummy_i32.ctypes.data, dummy_i32.ctypes.data, dummy_i32.ctypes.data, dummy_u8.ctypes.data,
+                        1,
                     )
                 lib.pf3d_draw_line_z(
                     fb_arr.ctypes.data, pitch, z_buf.ctypes.data, 64, 64, r_off, g_off, b_off,
@@ -1426,6 +1435,287 @@ class TestPyForge3D(unittest.TestCase):
         r_paint.draw_voxel_highlight(s_hl, cam_close, (0, 0, 0), color=(255, 255, 0), width=2)
         arr_hl = pygame.surfarray.array3d(s_hl)
         self.assertTrue(np.any(arr_hl[:, :, 0] > 200))
+
+    def test_39_skydome_roll_geometry_and_highlight_clipping(self) -> None:
+        # SkyDome3D roll direction must match Matrix4.view_rotation_3x3 projected horizon!
+        sky = SkyDome3D(time_of_day=0.25)
+        for roll_val in (0.45, -0.45):
+            cam = Camera3D(position=(0.0, 2.0, 0.0), yaw=0.0, pitch=0.0, roll=roll_val, fov=70.0)
+            surf = pygame.Surface((200, 160), depth=32)
+            sky.draw(surf, cam)
+            arr = pygame.surfarray.array3d(surf).astype(np.int32)
+            # Project distant 3D horizon points left (-10, 2, 10) and right (+10, 2, 10)
+            pts_c = cam.world_to_camera(np.array([[-10.0, 2.0, 10.0], [10.0, 2.0, 10.0]], dtype=np.float32))
+            pts_2d = cam.project_camera_vertices(pts_c, 200, 160)
+            ly = int(round(float(pts_2d[0, 1])))
+            ry = int(round(float(pts_2d[1, 1])))
+            # Left column should be tilted in the exact same direction as ly vs half_h (80)
+            if roll_val > 0.0:
+                self.assertLess(ly, 80)
+                self.assertGreater(ry, 80)
+            else:
+                self.assertGreater(ly, 80)
+                self.assertLess(ry, 80)
+            # Above each side's projected horizon must be bluer sky than below it (ground)
+            lx = max(5, min(194, int(round(float(pts_2d[0, 0])))))
+            rx = max(5, min(194, int(round(float(pts_2d[1, 0])))))
+            self.assertGreater(int(arr[lx, max(2, ly - 25), 2]), int(arr[lx, min(157, ly + 25), 2]))
+            self.assertGreater(int(arr[rx, max(2, ry - 25), 2]), int(arr[rx, min(157, ry + 25), 2]))
+
+        # Highlight clipping near eye plane with tiny near_z does not overflow or crash
+        r = Renderer3D(160, 120)
+        cam_extreme = Camera3D(position=(0.01, 0.5, -0.06), yaw=0.2, pitch=-0.1, near=0.05, fov=95.0)
+        s_hl = pygame.Surface((160, 120), depth=32)
+        s_hl.fill((0, 0, 0))
+        r.draw_voxel_highlight(s_hl, cam_extreme, (0, 0, 0), color=(255, 255, 0), width=2)
+        self.assertTrue(np.any(pygame.surfarray.array3d(s_hl)[:, :, 0] > 180))
+
+    def test_40_c99_batch_meshes_lines_and_tex_bounds_guard(self) -> None:
+        from pyforge3d.renderer import native_bridge
+
+        t1 = Texture2D(np.full((16, 16, 3), (60, 190, 80), dtype=np.uint8))
+        t2 = Texture2D(np.full((16, 16, 3), (190, 70, 60), dtype=np.uint8))
+        scene = Scene3D()
+        c1 = Primitives.textured_cube(size=1.0, top_texture=t1, side_texture=t1, position=(-1.0, 0.0, 4.0), rotation=(0.2, 0.4, 0.0))
+        c2 = Primitives.textured_cube(size=1.0, top_texture=t2, side_texture=t2, position=(1.0, 0.0, 4.0), rotation=(0.1, -0.3, 0.0))
+        wire = Primitives.cube(size=1.4, color=(255, 220, 40), position=(0.0, 0.8, 4.5), outline_color=(255, 220, 40))
+        wire.wireframe = True
+        sph = Primitives.sphere(radius=0.6, rings=6, sectors=10, color=(70, 150, 240), position=(0.0, -0.8, 4.2))
+        scene.add_mesh(c1, c2, wire, sph)
+
+        cam = Camera3D(position=(0.0, 0.4, 0.0), fov=70.0)
+        s_np = pygame.Surface((240, 180), depth=32)
+        r_np = Renderer3D(240, 180, textured=True, render_scale=1.0, use_native=False)
+        r_np.fog.enabled = False
+        f_np = r_np.render_scene(s_np, cam, scene=scene)
+        self.assertGreater(f_np, 20)
+
+        if native_bridge.HAS_NATIVE_RASTERIZER and native_bridge.NATIVE_LIB is not None:
+            s_nat = pygame.Surface((240, 180), depth=32)
+            r_nat = Renderer3D(240, 180, textured=True, render_scale=1.0, use_native=True)
+            r_nat.fog.enabled = False
+            f_nat = r_nat.render_scene(s_nat, cam, scene=scene)
+            self.assertEqual(f_nat, f_np)
+            arr_nat = pygame.surfarray.array3d(s_nat).astype(np.int16)
+            arr_np = pygame.surfarray.array3d(s_np).astype(np.int16)
+            self.assertLess(float(np.abs(arr_nat - arr_np).mean()), 4.0)
+            r_nat.close()
+
+            # Out-of-range tid & NaN/Inf UV fuzzing in C99 pf3d_rasterize_polygon
+            lib = native_bridge.NATIVE_LIB
+            surf = pygame.Surface((64, 64), depth=32)
+            sh = surf.get_shifts()
+            r_off, g_off, b_off = int(sh[0]) >> 3, int(sh[1]) >> 3, int(sh[2]) >> 3
+            pitch = int(surf.get_pitch())
+            z_buf = np.zeros((64, 64), dtype=np.float32)
+            dummy_rgb = np.full((1, 3), 120, dtype=np.uint8)
+            dummy_alp = np.full((1,), 255, dtype=np.uint8)
+            dummy_i32 = np.array([0], dtype=np.int32)
+            dummy_wh = np.array([1], dtype=np.int32)
+            dummy_u8 = np.array([0], dtype=np.uint8)
+            px = np.array([8.0, 50.0, 28.0], dtype=np.float32)
+            py = np.array([8.0, 8.0, 50.0], dtype=np.float32)
+            iz = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+            bad_u = np.array([float("nan"), 1e12, -1e9], dtype=np.float32)
+            bad_v = np.array([0.0, float("inf"), 1.0], dtype=np.float32)
+            buf = surf.get_buffer()
+            fb = np.frombuffer(buf, dtype=np.uint8)
+            try:
+                # Out-of-bounds tid=9999 must be safely clamped to untextured solid fallback (no segfault)
+                lib.pf3d_rasterize_polygon(
+                    fb.ctypes.data, pitch, z_buf.ctypes.data, 64, 64, r_off, g_off, b_off,
+                    px.ctypes.data, py.ctypes.data, iz.ctypes.data,
+                    bad_u.ctypes.data, bad_v.ctypes.data, 3, 9999,
+                    1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 200, 120, 40, 255,
+                    dummy_rgb.ctypes.data, dummy_alp.ctypes.data,
+                    dummy_i32.ctypes.data, dummy_wh.ctypes.data, dummy_wh.ctypes.data, dummy_u8.ctypes.data,
+                    1,
+                )
+                # Valid tid=0 with NaN/Inf/huge UVs must safely fall back to solid color
+                lib.pf3d_rasterize_polygon(
+                    fb.ctypes.data, pitch, z_buf.ctypes.data, 64, 64, r_off, g_off, b_off,
+                    px.ctypes.data, py.ctypes.data, iz.ctypes.data,
+                    bad_u.ctypes.data, bad_v.ctypes.data, 3, 0,
+                    1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 40, 200, 90, 255,
+                    dummy_rgb.ctypes.data, dummy_alp.ctypes.data,
+                    dummy_i32.ctypes.data, dummy_wh.ctypes.data, dummy_wh.ctypes.data, dummy_u8.ctypes.data,
+                    1,
+                )
+            finally:
+                del fb
+                del buf
+
+        # Pure-NumPy canonical_uv=True with degenerate first triangle + NaN UV fallback
+        rast = SoftwareTexturedRasterizer(64, 64)
+        rast.begin_frame(clear_color=(0, 0, 0))
+        tex_chk = Texture2D(np.full((8, 8, 3), (40, 210, 90), dtype=np.uint8))
+        degen_first_tri = [(10.0, 10.0, 0.5), (10.0, 10.0, 0.5), (50.0, 10.0, 0.5), (50.0, 50.0, 0.5)]
+        rast.draw_planar_polygon(degen_first_tri, texture=tex_chk, canonical_uv=True, uv_scale=(3.0, 2.0))
+        self.assertGreater(int(rast.color_buf[20, 40, 1]), 150)
+        rast.draw_planar_polygon(
+            [(10.0, 10.0, 0.5), (50.0, 10.0, 0.5), (30.0, 50.0, 0.5)],
+            uvs=[(float("nan"), 0.0), (1.0, 0.0), (0.5, 1.0)],
+            texture=tex_chk,
+            solid_color=(210, 40, 40),
+        )
+
+    def test_41_bulk_heightmap_api_and_obj_comments_mtl_options(self) -> None:
+        dirt = VoxelMaterial(top=(110, 80, 50), side=(110, 80, 50), bottom=(90, 60, 40), name="Dirt")
+        grass = VoxelMaterial(top=(60, 185, 75), side=(110, 80, 50), bottom=(90, 60, 40), name="Grass")
+        water = VoxelMaterial(top=(40, 110, 225), side=(40, 110, 225), bottom=(30, 90, 200), alpha=155, solid=False, name="Water")
+
+        noise = FractalNoise2D(seed=17, octaves=3, scale=16.0)
+        world = ChunkedVoxelWorld.from_heightmap(
+            noise,
+            chunk_size=8,
+            max_height=6,
+            material=dirt,
+            surface_material=grass,
+            water_level=2,
+            water_material=water,
+        )
+        created = world.update_chunks_around(0.0, 0.0, load_radius=1, unload_radius=2, max_new_per_call=9)
+        self.assertEqual(created, 9)
+        self.assertGreater(world.total_blocks, 9 * 64)
+
+        # Direct fill_heightmap with custom 2D height grid
+        w2 = ChunkedVoxelWorld(chunk_size=8)
+        heights = np.zeros((8, 8), dtype=np.int32)
+        heights[3, 4] = 4
+        written = w2.fill_heightmap(0, 0, heights, dirt, surface_material=grass, water_level=2, water_material=water)
+        self.assertGreater(written, 64)
+        self.assertEqual(w2.get_block(3, 4, 4), grass)
+        self.assertEqual(w2.get_block(3, 2, 4), dirt)
+        self.assertEqual(w2.get_block(0, 2, 0), water)
+        self.assertEqual(w2.get_highest_solid_y(3, 4), 4)
+        self.assertEqual(w2.get_highest_solid_y(0, 0), 0)
+
+        # OBJLoader with inline # comments, negative indices, and MTL map_Kd options (-s 1 1 1 tex.png)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            tex_path = tmp_dir / "crate.png"
+            s_tex = pygame.Surface((8, 8))
+            s_tex.fill((220, 140, 40))
+            pygame.image.save(s_tex, str(tex_path))
+
+            mtl_path = tmp_dir / "crate.mtl"
+            mtl_path.write_text(
+                "newmtl CrateMat # main material\nKd 0.9 0.6 0.2 # warm\nmap_Kd -s 1 1 1 crate.png # scaled\n",
+                encoding="utf-8",
+            )
+            obj_path = tmp_dir / "crate.obj"
+            obj_path.write_text(
+                "mtllib crate.mtl # material lib\n"
+                "usemtl CrateMat\n"
+                "v 0 0 0 # origin\n"
+                "v 1 0 0 # x\n"
+                "v 1 1 0 # xy\n"
+                "v 0 1 0 # y\n"
+                "vt 0 0 # uv0\n"
+                "vt 1 0\n"
+                "vt 1 1\n"
+                "vt 0 1\n"
+                "f -4/-4 -3/-3 -2/-2 -1/-1 # quad via negative indices\n",
+                encoding="utf-8",
+            )
+            mesh = Mesh3D.from_obj(str(obj_path))
+            self.assertEqual(len(mesh.vertices), 4)
+            self.assertEqual(len(mesh.faces), 2)
+            self.assertIsNotNone(mesh.face_textures[0])
+
+        with self.assertRaises(ValueError):
+            OBJLoader.parse_obj_text("v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+
+        empty_mesh = Mesh3D(vertices=[[0.0, 0.0, 0.0]], faces=[])
+        self.assertEqual(empty_mesh.face_colors.shape, (0, 3))
+
+    def test_42_full_scene_parity_env_lib_and_physics_nan_safety(self) -> None:
+        from pyforge3d.renderer import native_bridge
+
+        # 1. Mixed scene parity: terrain + water + cutout glass + textured mesh + wireframe + dynamic PointLight + sky + fog
+        grass_tex = Texture2D(np.full((16, 16, 3), (75, 175, 65), dtype=np.uint8))
+        glass_rgba = np.full((16, 16, 4), (160, 215, 255, 110), dtype=np.uint8)
+        glass_rgba[0, :, 3] = 255
+        glass_tex = Texture2D(glass_rgba)
+        grass_mat = VoxelMaterial(top_texture=grass_tex, side_texture=grass_tex, bottom_texture=grass_tex, name="G")
+        water_mat = VoxelMaterial(top=(30, 100, 230), side=(30, 100, 230), bottom=(30, 100, 230), alpha=145, solid=False, name="W")
+        glass_mat = VoxelMaterial(top_texture=glass_tex, side_texture=glass_tex, bottom_texture=glass_tex, alpha=190, name="Gl")
+
+        world = ChunkedVoxelWorld(chunk_size=8, greedy_meshing=True)
+        for x in range(-4, 5):
+            for z in range(1, 9):
+                world.set_block_raw(x, 0, z, grass_mat)
+        world.set_block_raw(0, 1, 4, water_mat)
+        world.set_block_raw(1, 1, 5, glass_mat)
+
+        scene = Scene3D()
+        box = Primitives.textured_cube(size=0.9, top_texture=grass_tex, side_texture=grass_tex, position=(-1.2, 1.6, 4.5))
+        wire = Primitives.cube(size=0.8, color=(255, 200, 40), position=(1.4, 1.8, 4.0), outline_color=(255, 200, 40))
+        wire.wireframe = True
+        scene.add_mesh(box, wire)
+
+        cam = Camera3D(position=(0.2, 3.0, -1.5), yaw=0.0, pitch=-0.35, fov=72.0, near=0.1, far=40.0)
+        sky = SkyDome3D(time_of_day=0.25)
+        torch = PointLight(position=(0.0, 2.5, 4.0), intensity=1.1, radius=10.0, color=(255, 190, 90))
+
+        s_np = pygame.Surface((240, 160), depth=32)
+        r_np = Renderer3D(240, 160, textured=True, render_scale=1.0, use_native=False)
+        sky.sync_lighting(r_np.light, r_np.fog)
+        r_np.render_scene(s_np, cam, scene=scene, voxel_world=world, sky_dome=sky, dynamic_lights=[torch])
+
+        if native_bridge.HAS_NATIVE_RASTERIZER and native_bridge.NATIVE_LIB is not None:
+            s_nat = pygame.Surface((240, 160), depth=32)
+            r_nat = Renderer3D(240, 160, textured=True, render_scale=1.0, use_native=True)
+            sky.sync_lighting(r_nat.light, r_nat.fog)
+            r_nat.render_scene(s_nat, cam, scene=scene, voxel_world=world, sky_dome=sky, dynamic_lights=[torch])
+            arr_nat = pygame.surfarray.array3d(s_nat).astype(np.int16)
+            arr_np = pygame.surfarray.array3d(s_np).astype(np.int16)
+            self.assertLess(float(np.abs(arr_nat - arr_np).mean()), 5.0)
+            r_nat.close()
+
+        # 2. PYFORGE3D_NATIVE_LIB nonexistent path gracefully falls back to NumPy with warning
+        src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env_bad = os.environ.copy()
+        env_bad["PYFORGE3D_NATIVE_LIB"] = os.path.join(src_dir, "nonexistent_pf3d.so")
+        env_bad["SDL_VIDEODRIVER"] = "dummy"
+        proc_bad = subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {src_dir!r}); import pyforge3d; assert not pyforge3d.HAS_NATIVE_RASTERIZER"],
+            env=env_bad,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_bad.returncode, 0, msg=proc_bad.stderr or proc_bad.stdout)
+
+        # 3. Physics body NaN/Inf dt and move inputs never mutate or raise
+        body = VoxelPhysicsBody(position=(2.5, 4.0, 2.5))
+        start_pos = body.position
+        self.assertEqual(body.step(world, dt=float("nan")), start_pos)
+        self.assertEqual(body.step(world, dt=0.016, move_x=float("inf")), start_pos)
+
+        # 4. Concurrent world heightmap + blocks view + mutation across threads
+        errors: list[BaseException] = []
+        stop_flag = threading.Event()
+
+        def reader() -> None:
+            try:
+                while not stop_flag.is_set():
+                    _ = world.get_highest_solid_y(0, 4)
+                    _ = len(world.blocks)
+                    _ = list(world.blocks)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            for k in range(30):
+                world.set_block(k % 4, 2, 4, grass_mat)
+                world.remove_block(k % 4, 2, 4)
+        finally:
+            stop_flag.set()
+            t.join()
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

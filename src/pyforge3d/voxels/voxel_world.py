@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, TYPE_CHECKING
 import numpy as np
 from ..textures.atlas import TextureAtlas
 from ..textures.texture2d import Texture2D
+
+if TYPE_CHECKING:
+    from .chunked_world import Chunk3D
 
 
 @dataclass(frozen=True)
@@ -28,17 +31,21 @@ class VoxelMaterial:
 
     def __post_init__(self) -> None:
         if self.top is not None:
-            object.__setattr__(self, "top", (int(self.top[0]), int(self.top[1]), int(self.top[2])))
+            top_rgb = (int(self.top[0]), int(self.top[1]), int(self.top[2]))
         else:
             col = self.top_texture.avg_color if self.top_texture is not None else (
                 self.side_texture.avg_color if self.side_texture is not None else (180, 180, 180)
             )
-            object.__setattr__(self, "top", (int(col[0]), int(col[1]), int(col[2])))
+            top_rgb = (int(col[0]), int(col[1]), int(col[2]))
+        object.__setattr__(self, "top", top_rgb)
+
         if self.side is not None:
-            object.__setattr__(self, "side", (int(self.side[0]), int(self.side[1]), int(self.side[2])))
+            side_rgb = (int(self.side[0]), int(self.side[1]), int(self.side[2]))
         else:
-            col = self.side_texture.avg_color if self.side_texture is not None else self.top
-            object.__setattr__(self, "side", (int(col[0]), int(col[1]), int(col[2])))
+            col = self.side_texture.avg_color if self.side_texture is not None else top_rgb
+            side_rgb = (int(col[0]), int(col[1]), int(col[2]))
+        object.__setattr__(self, "side", side_rgb)
+
         if self.bottom is not None:
             object.__setattr__(self, "bottom", (int(self.bottom[0]), int(self.bottom[1]), int(self.bottom[2])))
         elif self.bottom_texture is not None:
@@ -56,11 +63,13 @@ class VoxelMaterial:
 
     def color_for_normal(self, normal: tuple[int, int, int]) -> tuple[int, int, int]:
         ny = normal[1]
+        top_rgb = self.top if self.top is not None else (180, 180, 180)
+        side_rgb = self.side if self.side is not None else top_rgb
         if ny > 0:
-            return self.top
+            return top_rgb
         if ny < 0:
-            return self.bottom if self.bottom is not None else self.side
-        return self.side
+            return self.bottom if self.bottom is not None else side_rgb
+        return side_rgb
 
     def texture_for_normal(self, normal: tuple[int, int, int]) -> Texture2D | None:
         ny = normal[1]
@@ -210,11 +219,11 @@ class VoxelWorld:
             self.blocks.clear()
             self._chunked.clear()
 
-    def export_blocks(self, material_to_id) -> list[list[Any]]:
+    def export_blocks(self, material_to_id: Callable[[Any], str | int]) -> list[list[Any]]:
         """Export all blocks as JSON-friendly `[x, y, z, material_id]` records."""
         return [[int(x), int(y), int(z), material_to_id(mat)] for (x, y, z), mat in self.blocks.items()]
 
-    def import_blocks(self, records: list[list[Any]], id_to_material) -> int:
+    def import_blocks(self, records: list[list[Any]], id_to_material: Callable[[str | int], Any]) -> int:
         """Load blocks from `export_blocks()` records, returning the number of imported blocks."""
         with self._lock:
             self.clear()
@@ -289,7 +298,7 @@ class VoxelWorld:
         half_h: float,
         proj_scale: float,
         rebuild_budget_ms: float | None = None,
-    ):
+    ) -> tuple[list[Chunk3D], TextureAtlas]:
         return self._chunked.get_visible_chunks(
             cam_pos,
             view_mat,

@@ -34,7 +34,7 @@
   #define PF3D_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define PF3D_ABI_VERSION 2
+#define PF3D_ABI_VERSION 3
 #define PF3D_MAX_THREADS 8
 
 PF3D_EXPORT int pf3d_abi_version(void) {
@@ -51,9 +51,11 @@ static inline float clamp_f(float v, float lo, float hi) {
 }
 
 static inline int wrap_tex(float val, float max_val, int dim, int is_pow2) {
-    if (dim <= 0) return 0;
+    if (dim <= 0 || !isfinite(val)) return 0;
+    float mv = (!isfinite(max_val) || max_val > 16777215.0f) ? 16777215.0f : max_val;
+    if (mv <= 0.0f) return 0;
     if (!(val > 0.0f)) return 0;
-    if (!(val < max_val)) val = max_val;
+    if (!(val < mv)) val = mv;
     int t = (int)val;
     if (t < 0) t = 0;
     return is_pow2 ? (t & (dim - 1)) : (t % dim);
@@ -228,17 +230,18 @@ PF3D_EXPORT int pf3d_mesh_chunk_greedy(
         !out_alphas || !out_emissive || !out_ao || !out_is_tr || !out_mids || !out_ftypes) {
         return 0;
     }
-    if (cs <= 0 || h_span <= 0 || max_faces <= 0 || n_mats <= 0) return 0;
+    if (cs <= 0 || cs > 1024 || h_span <= 0 || h_span > 65536 || max_faces <= 0 || n_mats <= 0) return 0;
 
     const int sx_dim = cs + 2;
     const int sy_dim = h_span + 2;
     const int sz_dim = cs + 2;
     const int stride_y = sz_dim;
     const int stride_x = sy_dim * sz_dim;
-    const int total_cells = sx_dim * sy_dim * sz_dim;
+    const size_t total_cells_sz = (size_t)sx_dim * (size_t)sy_dim * (size_t)sz_dim;
+    const int total_cells = (int)total_cells_sz;
 
     uint8_t stack_occ[4096];
-    uint8_t *occ = (total_cells <= 4096) ? stack_occ : (uint8_t *)malloc((size_t)total_cells);
+    uint8_t *occ = (total_cells_sz <= 4096) ? stack_occ : (uint8_t *)malloc(total_cells_sz);
     if (!occ) return 0;
 
     for (int i = 0; i < total_cells; ++i) {
@@ -247,10 +250,11 @@ PF3D_EXPORT int pf3d_mesh_chunk_greedy(
     }
 
     const int max_slice = (cs > h_span ? cs : h_span) * cs;
+    const size_t max_slice_sz = (size_t)max_slice;
     int32_t stack_keys[2048];
     int32_t stack_rects[2048 * 5];
-    int32_t *keys = (max_slice <= 2048) ? stack_keys : (int32_t *)malloc((size_t)max_slice * sizeof(int32_t));
-    int32_t *rects = (max_slice <= 2048) ? stack_rects : (int32_t *)malloc((size_t)max_slice * 5 * sizeof(int32_t));
+    int32_t *keys = (max_slice_sz <= 2048) ? stack_keys : (int32_t *)malloc(max_slice_sz * sizeof(int32_t));
+    int32_t *rects = (max_slice_sz <= 2048) ? stack_rects : (int32_t *)malloc(max_slice_sz * 5 * sizeof(int32_t));
     if (!keys || !rects) {
         if (occ != stack_occ) free(occ);
         if (keys && keys != stack_keys) free(keys);
@@ -593,8 +597,8 @@ PF3D_EXPORT int pf3d_mesh_chunk_greedy(
  * ============================================================================ */
 
 typedef struct {
-    int16_t min_x, max_x, min_y, max_y;
-    int16_t tid;
+    int32_t min_x, max_x, min_y, max_y;
+    int32_t tid;
     uint8_t n_verts;
     uint8_t alp;
     uint8_t use_tex;
@@ -736,8 +740,8 @@ static void rasterize_poly_list_band(
             if (x_end > max_x) x_end = max_x;
             if (x_start > x_end) continue;
 
-            float *z_row = z_buf + (size_t)py * width;
-            uint8_t *fb_row = fb_bgra + (size_t)py * pitch_bytes;
+            float *z_row = z_buf + (size_t)py * (size_t)width;
+            uint8_t *fb_row = fb_bgra + (size_t)py * (size_t)pitch_bytes;
             uint32_t *fb_u32 = (uint32_t *)fb_row;
             const float xf0 = (float)x_start + 0.5f;
             float rz = az * xf0 + bz * yf + cz;
@@ -759,10 +763,10 @@ static void rasterize_poly_list_band(
                     const float sb_p = (float)q->sb * pa;
                     for (int px = x_start; px <= x_end; ++px) {
                         if (rz > z_row[px]) {
-                            uint8_t *p = fb_row + px * 4;
-                            p[r_off] = (uint8_t)((float)p[r_off] * ipa + sr_p);
-                            p[g_off] = (uint8_t)((float)p[g_off] * ipa + sg_p);
-                            p[b_off] = (uint8_t)((float)p[b_off] * ipa + sb_p);
+                            uint8_t *p = fb_row + (size_t)px * 4;
+                            p[r_off] = clamp_u8((float)p[r_off] * ipa + sr_p);
+                            p[g_off] = clamp_u8((float)p[g_off] * ipa + sg_p);
+                            p[b_off] = clamp_u8((float)p[b_off] * ipa + sb_p);
                         }
                         rz += az;
                     }
@@ -1299,6 +1303,7 @@ static int pf3d_render_voxel_chunks_impl(
     const int32_t *tex_widths,
     const int32_t *tex_heights,
     const uint8_t *tex_cutout,
+    int n_textures,
     int clear_z,
     int n_dyn_lights,
     const float *dyn_lights,    /* [n_dyn_lights * 9]: x, y, z, intensity, radius2, attenuation, r, g, b */
@@ -1595,7 +1600,7 @@ static int pf3d_render_voxel_chunks_impl(
             const uint8_t sb = clamp_u8(col[2] * shb_inv_ff + fb_add);
 
             int tid = (depth <= lod_dist) ? (int)tex_ids[fi] : -1;
-            if (tid >= 0 && (!atlas_rgb || !atlas_alpha || !tex_offsets || !tex_widths ||
+            if (tid >= 0 && (tid >= n_textures || !atlas_rgb || !atlas_alpha || !tex_offsets || !tex_widths ||
                              !tex_heights || !tex_cutout || tex_widths[tid] <= 0 || tex_heights[tid] <= 0)) {
                 tid = -1;
             }
@@ -1634,11 +1639,11 @@ static int pf3d_render_voxel_chunks_impl(
             const float b2 = -b0 - b1;
             const float c2 = 1.0f - c0 - c1;
 
-            dst->min_x = (int16_t)min_xi;
-            dst->max_x = (int16_t)max_xi;
-            dst->min_y = (int16_t)min_yi;
-            dst->max_y = (int16_t)max_yi;
-            dst->tid = (int16_t)tid;
+            dst->min_x = (int32_t)min_xi;
+            dst->max_x = (int32_t)max_xi;
+            dst->min_y = (int32_t)min_yi;
+            dst->max_y = (int32_t)max_yi;
+            dst->tid = (int32_t)tid;
             dst->n_verts = (uint8_t)nv;
             dst->alp = alp;
             dst->use_tex = (uint8_t)use_tex;
@@ -1662,8 +1667,10 @@ static int pf3d_render_voxel_chunks_impl(
                 dst->av = a0 * v0z + a1 * v1z + a2 * v2z;
                 dst->bv = b0 * v0z + b1 * v1z + b2 * v2z;
                 dst->cv = c0 * v0z + c1 * v1z + c2 * v2z;
-                dst->max_u = tw_f * tu - 1e-3f;
-                dst->max_v = th_f * tv - 1e-3f;
+                const float raw_mu = tw_f * tu - 1e-3f;
+                const float raw_mv = th_f * tv - 1e-3f;
+                dst->max_u = (!isfinite(raw_mu) || raw_mu > 16777215.0f) ? 16777215.0f : raw_mu;
+                dst->max_v = (!isfinite(raw_mv) || raw_mv > 16777215.0f) ? 16777215.0f : raw_mv;
             } else {
                 dst->au = dst->bu = dst->cu = 0.0f;
                 dst->av = dst->bv = dst->cv = 0.0f;
@@ -1723,6 +1730,110 @@ static int pf3d_render_voxel_chunks_impl(
     return n_op + n_tr;
 }
 
+PF3D_EXPORT int pf3d_render_voxel_chunks(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    int n_chunks,
+    const uintptr_t *c_quads,
+    const uintptr_t *c_normals,
+    const uintptr_t *c_colors,
+    const uintptr_t *c_uv_scales,
+    const uintptr_t *c_tex_ids,
+    const uintptr_t *c_alphas,
+    const uintptr_t *c_emissive,
+    const uintptr_t *c_ao,
+    const uintptr_t *c_is_tr,
+    const int32_t *c_counts,
+    float cam_x, float cam_y, float cam_z,
+    const float *view_mat,
+    float near_z, float far_z,
+    float half_w, float half_h, float proj_scale,
+    float lod_dist,
+    int light_type,
+    float lx, float ly, float lz,
+    float l_ambient, float l_diffuse, float l_atten,
+    float l_cr, float l_cg, float l_cb,
+    int fog_enabled, float fog_near, float fog_inv_span,
+    float fog_r, float fog_g, float fog_b,
+    const uint8_t *atlas_rgb,
+    const uint8_t *atlas_alpha,
+    const int32_t *tex_offsets,
+    const int32_t *tex_widths,
+    const int32_t *tex_heights,
+    const uint8_t *tex_cutout,
+    int n_textures,
+    int clear_z,
+    int n_dyn_lights,
+    const float *dyn_lights
+);
+
+PF3D_EXPORT int pf3d_render_voxel_chunks_opaque(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    int n_chunks,
+    const uintptr_t *c_quads,
+    const uintptr_t *c_normals,
+    const uintptr_t *c_colors,
+    const uintptr_t *c_uv_scales,
+    const uintptr_t *c_tex_ids,
+    const uintptr_t *c_alphas,
+    const uintptr_t *c_emissive,
+    const uintptr_t *c_ao,
+    const uintptr_t *c_is_tr,
+    const int32_t *c_counts,
+    float cam_x, float cam_y, float cam_z,
+    const float *view_mat,
+    float near_z, float far_z,
+    float half_w, float half_h, float proj_scale,
+    float lod_dist,
+    int light_type,
+    float lx, float ly, float lz,
+    float l_ambient, float l_diffuse, float l_atten,
+    float l_cr, float l_cg, float l_cb,
+    int fog_enabled, float fog_near, float fog_inv_span,
+    float fog_r, float fog_g, float fog_b,
+    const uint8_t *atlas_rgb,
+    const uint8_t *atlas_alpha,
+    const int32_t *tex_offsets,
+    const int32_t *tex_widths,
+    const int32_t *tex_heights,
+    const uint8_t *tex_cutout,
+    int n_textures,
+    int clear_z,
+    int n_dyn_lights,
+    const float *dyn_lights
+);
+
+PF3D_EXPORT int pf3d_render_voxel_translucent_range(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    const uint8_t *atlas_rgb,
+    const uint8_t *atlas_alpha,
+    const int32_t *tex_offsets,
+    const int32_t *tex_widths,
+    const int32_t *tex_heights,
+    int start_idx,
+    float min_depth
+);
+
 PF3D_EXPORT int pf3d_render_voxel_chunks_ctx(
     PF3DContext *ctx,
     uint8_t *fb_bgra,
@@ -1761,10 +1872,23 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_ctx(
     const int32_t *tex_widths,
     const int32_t *tex_heights,
     const uint8_t *tex_cutout,
+    int n_textures,
     int clear_z,
     int n_dyn_lights,
     const float *dyn_lights
 ) {
+    if (!ctx) {
+        return pf3d_render_voxel_chunks(
+            fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
+            n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
+            c_alphas, c_emissive, c_ao, c_is_tr, c_counts,
+            cam_x, cam_y, cam_z, view_mat, near_z, far_z, half_w, half_h, proj_scale,
+            lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
+            fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
+            atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
+            n_textures, clear_z, n_dyn_lights, dyn_lights
+        );
+    }
     return pf3d_render_voxel_chunks_impl(
         ctx, fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
         n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
@@ -1773,7 +1897,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_ctx(
         lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
         fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
         atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
-        clear_z, n_dyn_lights, dyn_lights, 1
+        n_textures, clear_z, n_dyn_lights, dyn_lights, 1
     );
 }
 
@@ -1815,10 +1939,23 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_opaque_ctx(
     const int32_t *tex_widths,
     const int32_t *tex_heights,
     const uint8_t *tex_cutout,
+    int n_textures,
     int clear_z,
     int n_dyn_lights,
     const float *dyn_lights
 ) {
+    if (!ctx) {
+        return pf3d_render_voxel_chunks_opaque(
+            fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
+            n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
+            c_alphas, c_emissive, c_ao, c_is_tr, c_counts,
+            cam_x, cam_y, cam_z, view_mat, near_z, far_z, half_w, half_h, proj_scale,
+            lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
+            fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
+            atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
+            n_textures, clear_z, n_dyn_lights, dyn_lights
+        );
+    }
     return pf3d_render_voxel_chunks_impl(
         ctx, fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
         n_chunks, c_quads, c_normals, c_colors, c_uv_scales, c_tex_ids,
@@ -1827,7 +1964,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_opaque_ctx(
         lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
         fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
         atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
-        clear_z, n_dyn_lights, dyn_lights, 0
+        n_textures, clear_z, n_dyn_lights, dyn_lights, 0
     );
 }
 
@@ -1849,7 +1986,12 @@ PF3D_EXPORT int pf3d_render_voxel_translucent_range_ctx(
     int start_idx,
     float min_depth
 ) {
-    if (!ctx) ctx = &g_default_ctx;
+    if (!ctx) {
+        return pf3d_render_voxel_translucent_range(
+            fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
+            atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, start_idx, min_depth
+        );
+    }
     if (!fb_bgra || !z_buf || width <= 0 || height <= 0 || pitch_bytes < width * 4) return ctx->tr_count;
     if (r_off < 0 || r_off >= 4 || g_off < 0 || g_off >= 4 || b_off < 0 || b_off >= 4) return ctx->tr_count;
     if (start_idx < 0) start_idx = 0;
@@ -1925,6 +2067,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks(
     const int32_t *tex_widths,
     const int32_t *tex_heights,
     const uint8_t *tex_cutout,
+    int n_textures,
     int clear_z,
     int n_dyn_lights,
     const float *dyn_lights
@@ -1943,7 +2086,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks(
         lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
         fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
         atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
-        clear_z, n_dyn_lights, dyn_lights, 1
+        n_textures, clear_z, n_dyn_lights, dyn_lights, 1
     );
 #ifdef _WIN32
     LeaveCriticalSection(&g_default_ctx_cs);
@@ -1990,6 +2133,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_opaque(
     const int32_t *tex_widths,
     const int32_t *tex_heights,
     const uint8_t *tex_cutout,
+    int n_textures,
     int clear_z,
     int n_dyn_lights,
     const float *dyn_lights
@@ -2008,7 +2152,7 @@ PF3D_EXPORT int pf3d_render_voxel_chunks_opaque(
         lod_dist, light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb,
         fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b,
         atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
-        clear_z, n_dyn_lights, dyn_lights, 0
+        n_textures, clear_z, n_dyn_lights, dyn_lights, 0
     );
 #ifdef _WIN32
     LeaveCriticalSection(&g_default_ctx_cs);
@@ -2089,7 +2233,8 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
     const int32_t *tex_offsets,
     const int32_t *tex_widths,
     const int32_t *tex_heights,
-    const uint8_t *tex_cutout
+    const uint8_t *tex_cutout,
+    int n_textures
 ) {
     if (!fb_bgra || !z_buf || !px_arr || !py_arr || !iz_arr ||
         n_verts < 3 || width <= 0 || height <= 0 || pitch_bytes < width * 4) {
@@ -2166,12 +2311,16 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
 
     float au = 0.0f, bu = 0.0f, cu = 0.0f;
     float av = 0.0f, bv = 0.0f, cv = 0.0f;
-    int valid_tid = (tid >= 0 && atlas_rgb != NULL && atlas_alpha != NULL &&
+    int valid_tid = (tid >= 0 && tid < n_textures &&
+                     atlas_rgb != NULL && atlas_alpha != NULL &&
                      tex_offsets != NULL && tex_widths != NULL &&
                      tex_heights != NULL && tex_cutout != NULL &&
                      tex_widths[tid] > 0 && tex_heights[tid] > 0) ? tid : -1;
     const int has_cut = (valid_tid >= 0) ? (int)tex_cutout[valid_tid] : 0;
-    int use_tex = (valid_tid >= 0) && (u_arr != NULL) && (v_arr != NULL);
+    const int bw = max_x - min_x + 1;
+    const int bh = max_y - min_y + 1;
+    int use_tex = (valid_tid >= 0) && (u_arr != NULL) && (v_arr != NULL) &&
+                  ((bw > 3) || (bh > 3) || has_cut);
     int t_off = 0, tw = 1, th = 1, tw_pow2 = 1, th_pow2 = 1;
     float max_u = 1.0f, max_v = 1.0f;
     if (use_tex) {
@@ -2195,8 +2344,10 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
             if (u_arr[k] > u_hi) u_hi = u_arr[k];
             if (v_arr[k] > v_hi) v_hi = v_arr[k];
         }
-        max_u = (u_hi > 1.0f ? ceilf(u_hi) : 1.0f) * tw_f - 1e-3f;
-        max_v = (v_hi > 1.0f ? ceilf(v_hi) : 1.0f) * th_f - 1e-3f;
+        const float raw_mu = (u_hi > 1.0f ? ceilf(u_hi) : 1.0f) * tw_f - 1e-3f;
+        const float raw_mv = (v_hi > 1.0f ? ceilf(v_hi) : 1.0f) * th_f - 1e-3f;
+        max_u = (!isfinite(raw_mu) || raw_mu > 16777215.0f) ? 16777215.0f : raw_mu;
+        max_v = (!isfinite(raw_mv) || raw_mv > 16777215.0f) ? 16777215.0f : raw_mv;
         const float u0z = u_arr[0] * iz0 * tw_f, u1z = u_arr[i1] * iz1 * tw_f, u2z = u_arr[i2] * iz2 * tw_f;
         const float v0z = v_arr[0] * iz0 * th_f, v1z = v_arr[i1] * iz1 * th_f, v2z = v_arr[i2] * iz2 * th_f;
         au = a0 * u0z + a1 * u1z + a2 * u2z;
@@ -2269,8 +2420,8 @@ PF3D_EXPORT void pf3d_rasterize_polygon(
         if (x_end > max_x) x_end = max_x;
         if (x_start > x_end) continue;
 
-        float *z_row = z_buf + (size_t)py * width;
-        uint8_t *fb_row = fb_bgra + (size_t)py * pitch_bytes;
+        float *z_row = z_buf + (size_t)py * (size_t)width;
+        uint8_t *fb_row = fb_bgra + (size_t)py * (size_t)pitch_bytes;
         uint32_t *fb_u32 = (uint32_t *)fb_row;
         const float xf0 = (float)x_start + 0.5f;
         float rz = az * xf0 + bz * yf + cz;
@@ -2416,12 +2567,100 @@ PF3D_EXPORT void pf3d_draw_line_z(
         const int px = clamp_i((int)(fx + 0.5f), 0, width - 1);
         const int py = clamp_i((int)(fy + 0.5f), 0, height - 1);
         const float iz_biased = fiz + fiz * z_bias_rel + z_bias_abs;
-        if (iz_biased >= z_buf[(size_t)py * width + px]) {
-            uint32_t *fb_u32 = (uint32_t *)(fb_bgra + (size_t)py * pitch_bytes);
+        if (iz_biased >= z_buf[(size_t)py * (size_t)width + (size_t)px]) {
+            uint32_t *fb_u32 = (uint32_t *)(fb_bgra + (size_t)py * (size_t)pitch_bytes);
             fb_u32[px] = packed;
         }
         fx += sx_step;
         fy += sy_step;
         fiz += siz_step;
+    }
+}
+
+PF3D_EXPORT void pf3d_rasterize_polygons_batch(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    int n_polys,
+    const float *px_all,
+    const float *py_all,
+    const float *iz_all,
+    const float *u_all,
+    const float *v_all,
+    const int32_t *vert_offsets,
+    const int32_t *vert_counts,
+    const int32_t *tids,
+    const uint8_t *has_uv,
+    const float *shades_rgb,
+    const float *fog_fs,
+    float fog_r,
+    float fog_g,
+    float fog_b,
+    const uint8_t *solid_rgb,
+    const uint8_t *alphas,
+    const uint8_t *atlas_rgb,
+    const uint8_t *atlas_alpha,
+    const int32_t *tex_offsets,
+    const int32_t *tex_widths,
+    const int32_t *tex_heights,
+    const uint8_t *tex_cutout,
+    int n_textures
+) {
+    if (!fb_bgra || !z_buf || n_polys <= 0 || !px_all || !py_all || !iz_all ||
+        !vert_offsets || !vert_counts || !tids || !has_uv ||
+        !shades_rgb || !fog_fs || !solid_rgb || !alphas) {
+        return;
+    }
+    for (int i = 0; i < n_polys; ++i) {
+        const int off = vert_offsets[i];
+        const int nv = vert_counts[i];
+        if (off < 0 || nv < 3) continue;
+        const int use_uv = (u_all != NULL && v_all != NULL && has_uv[i] != 0);
+        const float *sh = shades_rgb + (size_t)i * 3;
+        const uint8_t *col = solid_rgb + (size_t)i * 3;
+        pf3d_rasterize_polygon(
+            fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
+            px_all + off, py_all + off, iz_all + off,
+            use_uv ? (u_all + off) : NULL,
+            use_uv ? (v_all + off) : NULL,
+            nv, tids[i],
+            sh[0], sh[1], sh[2],
+            fog_fs[i], fog_r, fog_g, fog_b,
+            col[0], col[1], col[2], alphas[i],
+            atlas_rgb, atlas_alpha, tex_offsets, tex_widths, tex_heights, tex_cutout,
+            n_textures
+        );
+    }
+}
+
+PF3D_EXPORT void pf3d_draw_lines_z_batch(
+    uint8_t *fb_bgra,
+    int pitch_bytes,
+    float *z_buf,
+    int width,
+    int height,
+    int r_off,
+    int g_off,
+    int b_off,
+    int n_lines,
+    const float *lines_xyz,
+    const uint8_t *colors_rgb,
+    float z_bias_rel,
+    float z_bias_abs
+) {
+    if (!fb_bgra || !z_buf || n_lines <= 0 || !lines_xyz || !colors_rgb) return;
+    for (int i = 0; i < n_lines; ++i) {
+        const float *ln = lines_xyz + (size_t)i * 6;
+        const uint8_t *col = colors_rgb + (size_t)i * 3;
+        pf3d_draw_line_z(
+            fb_bgra, pitch_bytes, z_buf, width, height, r_off, g_off, b_off,
+            ln[0], ln[1], ln[2], ln[3], ln[4], ln[5],
+            col[0], col[1], col[2], z_bias_rel, z_bias_abs
+        );
     }
 }

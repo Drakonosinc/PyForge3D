@@ -24,25 +24,29 @@ class _ChunkedBlocksView(Mapping[tuple[int, int, int], tuple[int, int, int] | Vo
     def __getitem__(self, key: tuple[int, int, int]) -> tuple[int, int, int] | VoxelMaterial:
         bx, by, bz = int(key[0]), int(key[1]), int(key[2])
         cs = self._world.chunk_size
-        ch = self._world.chunks.get((bx // cs, bz // cs))
-        if ch is None:
-            raise KeyError(key)
-        return ch.blocks[(bx, by, bz)]
+        with self._world._lock:
+            ch = self._world.chunks.get((bx // cs, bz // cs))
+            if ch is None:
+                raise KeyError(key)
+            return ch.blocks[(bx, by, bz)]
 
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, tuple) or len(key) != 3:
             return False
         bx, by, bz = int(key[0]), int(key[1]), int(key[2])
         cs = self._world.chunk_size
-        ch = self._world.chunks.get((bx // cs, bz // cs))
-        return ch is not None and (bx, by, bz) in ch.blocks
+        with self._world._lock:
+            ch = self._world.chunks.get((bx // cs, bz // cs))
+            return ch is not None and (bx, by, bz) in ch.blocks
 
     def __iter__(self) -> Iterator[tuple[int, int, int]]:
-        for ch in list(self._world.chunks.values()):
-            yield from ch.blocks.keys()
+        with self._world._lock:
+            keys = [pos for ch in self._world.chunks.values() for pos in ch.blocks.keys()]
+        return iter(keys)
 
     def __len__(self) -> int:
-        return sum(len(ch.blocks) for ch in self._world.chunks.values())
+        with self._world._lock:
+            return sum(len(ch.blocks) for ch in self._world.chunks.values())
 
 
 def _greedy_mesh_slice_python(keys: np.ndarray) -> list[tuple[int, int, int, int, int]]:
@@ -334,7 +338,8 @@ class ChunkedVoxelWorld:
 
     @property
     def total_blocks(self) -> int:
-        return sum(len(ch.blocks) for ch in self.chunks.values())
+        with self._lock:
+            return sum(len(ch.blocks) for ch in self.chunks.values())
 
     def _chunk_coords(self, x: float, z: float) -> tuple[int, int]:
         cs = self.chunk_size
@@ -479,28 +484,162 @@ class ChunkedVoxelWorld:
         return bool(mat.solid) if isinstance(mat, VoxelMaterial) else True
 
     def _ensure_chunk_heightmap(self, ch: Chunk3D) -> None:
-        if not ch._heightmap_dirty:
-            return
-        hmap: dict[tuple[int, int], int] = {}
-        for (bx, by, bz), mat in ch.blocks.items():
-            if isinstance(mat, VoxelMaterial) and not mat.solid:
-                continue
-            col = (bx, bz)
-            prev = hmap.get(col)
-            if prev is None or by > prev:
-                hmap[col] = by
-        ch._col_max_solid_y = hmap
-        ch._heightmap_dirty = False
+        with self._lock:
+            if not ch._heightmap_dirty:
+                return
+            hmap: dict[tuple[int, int], int] = {}
+            for (bx, by, bz), mat in ch.blocks.items():
+                if isinstance(mat, VoxelMaterial) and not mat.solid:
+                    continue
+                col = (bx, bz)
+                prev = hmap.get(col)
+                if prev is None or by > prev:
+                    hmap[col] = by
+            ch._col_max_solid_y = hmap
+            ch._heightmap_dirty = False
 
     def get_highest_solid_y(self, x: int, z: int) -> int | None:
         ix, iz = math.floor(x), math.floor(z)
         cs = self.chunk_size
-        ch = self.chunks.get((ix // cs, iz // cs))
-        if ch is None:
-            return None
-        if ch._heightmap_dirty:
-            self._ensure_chunk_heightmap(ch)
-        return ch._col_max_solid_y.get((ix, iz))
+        with self._lock:
+            ch = self.chunks.get((ix // cs, iz // cs))
+            if ch is None:
+                return None
+            if ch._heightmap_dirty:
+                self._ensure_chunk_heightmap(ch)
+            return ch._col_max_solid_y.get((ix, iz))
+
+    def fill_heightmap(
+        self,
+        cx: int,
+        cz: int,
+        heights: np.ndarray,
+        material: tuple[int, int, int] | VoxelMaterial,
+        *,
+        min_y: int = 0,
+        surface_material: tuple[int, int, int] | VoxelMaterial | None = None,
+        water_level: int | None = None,
+        water_material: tuple[int, int, int] | VoxelMaterial | None = None,
+    ) -> int:
+        """
+        Bulk-populate a `(chunk_size, chunk_size)` heightmap column array directly into chunk `(cx, cz)`.
+        Much faster than nested Python `set_block_raw` loops and respects user edit overrides.
+        """
+        cs = self.chunk_size
+        h_arr = np.asarray(heights, dtype=np.int32)
+        if h_arr.shape != (cs, cs):
+            raise ValueError(f"heights must have shape ({cs}, {cs}), got {h_arr.shape}.")
+
+        base_mat = (
+            material
+            if isinstance(material, VoxelMaterial)
+            else (int(material[0]), int(material[1]), int(material[2]))
+        )
+        surf_mat = (
+            base_mat
+            if surface_material is None
+            else (
+                surface_material
+                if isinstance(surface_material, VoxelMaterial)
+                else (int(surface_material[0]), int(surface_material[1]), int(surface_material[2]))
+            )
+        )
+        wat_mat = (
+            None
+            if water_material is None
+            else (
+                water_material
+                if isinstance(water_material, VoxelMaterial)
+                else (int(water_material[0]), int(water_material[1]), int(water_material[2]))
+            )
+        )
+
+        icx, icz = int(cx), int(cz)
+        x0 = icx * cs
+        z0 = icz * cs
+        y_base = int(min_y)
+        written = 0
+
+        with self._lock:
+            ch = self._ensure_chunk(icx, icz)
+            blocks = ch.blocks
+            overrides = self._overrides
+            has_overrides = bool(overrides)
+            for lx in range(cs):
+                wx = x0 + lx
+                for lz in range(cs):
+                    wz = z0 + lz
+                    top_y = int(h_arr[lx, lz])
+                    if top_y >= y_base:
+                        for wy in range(y_base, top_y):
+                            pos = (wx, wy, wz)
+                            if not (has_overrides and pos in overrides):
+                                blocks[pos] = base_mat
+                                written += 1
+                        top_pos = (wx, top_y, wz)
+                        if not (has_overrides and top_pos in overrides):
+                            blocks[top_pos] = surf_mat
+                            written += 1
+                    if water_level is not None and wat_mat is not None and top_y < water_level:
+                        start_w = max(y_base, top_y + 1)
+                        for wy in range(start_w, water_level + 1):
+                            pos = (wx, wy, wz)
+                            if not (has_overrides and pos in overrides):
+                                blocks[pos] = wat_mat
+                                written += 1
+
+            ch.dirty = True
+            ch._grid_dirty = True
+            ch._bounds_dirty = True
+            ch._heightmap_dirty = True
+            if self._generating_chunk != (icx, icz):
+                for dx, dz in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nb = self.chunks.get((icx + dx, icz + dz))
+                    if nb is not None:
+                        nb.dirty = True
+            self._aggregate_dirty = True
+        return written
+
+    @classmethod
+    def from_heightmap(
+        cls,
+        height_source: Any,
+        *,
+        chunk_size: int = 8,
+        max_height: int = 8,
+        min_y: int = 0,
+        material: tuple[int, int, int] | VoxelMaterial = (90, 160, 75),
+        surface_material: tuple[int, int, int] | VoxelMaterial | None = None,
+        water_level: int | None = None,
+        water_material: tuple[int, int, int] | VoxelMaterial | None = None,
+        greedy_meshing: bool = True,
+    ) -> ChunkedVoxelWorld:
+        """
+        Construct a streaming `ChunkedVoxelWorld` from a 2D noise object (`.sample(gx, gz, normalized=True)`)
+        or a callable `fn(gx, gz) -> heights_2d`.
+        """
+        max_h = int(max_height)
+
+        def _gen(cx: int, cz: int, cs: int, world: ChunkedVoxelWorld) -> None:
+            xs = np.arange(cx * cs, (cx + 1) * cs, dtype=np.float32)
+            zs = np.arange(cz * cs, (cz + 1) * cs, dtype=np.float32)
+            gx, gz = np.meshgrid(xs, zs, indexing="ij")
+            if hasattr(height_source, "sample"):
+                heights = np.floor(np.asarray(height_source.sample(gx, gz, normalized=True), dtype=np.float32) * max_h).astype(np.int32)
+            else:
+                heights = np.asarray(height_source(gx, gz), dtype=np.int32)
+            world.fill_heightmap(
+                cx,
+                cz,
+                heights,
+                material,
+                min_y=min_y,
+                surface_material=surface_material,
+                water_level=water_level,
+                water_material=water_material,
+            )
+
+        return cls(chunk_size=chunk_size, generator_fn=_gen, greedy_meshing=greedy_meshing)
 
     def clear(self) -> None:
         with self._lock:
@@ -518,10 +657,11 @@ class ChunkedVoxelWorld:
             self._aggregate_dirty = True
 
     def export_overrides(self, material_to_id: Callable[[Any], str | int]) -> list[list[Any]]:
-        out: list[list[Any]] = []
-        for (bx, by, bz), mat in self._overrides.items():
-            out.append([int(bx), int(by), int(bz), None if mat is None else material_to_id(mat)])
-        return out
+        with self._lock:
+            out: list[list[Any]] = []
+            for (bx, by, bz), mat in self._overrides.items():
+                out.append([int(bx), int(by), int(bz), None if mat is None else material_to_id(mat)])
+            return out
 
     def import_overrides(
         self,
@@ -960,18 +1100,18 @@ class ChunkedVoxelWorld:
                 gx, gy, gz = ix + 1, iy + 1, iz + 1
                 if ny == 1:
                     occ = (
-                        occ_grid[gx + 1, gy + 1, gz].astype(np.int8)
-                        + occ_grid[gx - 1, gy + 1, gz].astype(np.int8)
-                        + occ_grid[gx, gy + 1, gz + 1].astype(np.int8)
-                        + occ_grid[gx, gy + 1, gz - 1].astype(np.int8)
+                        occ_grid[gx + 1, gy + 1, gz].astype(np.int32)
+                        + occ_grid[gx - 1, gy + 1, gz].astype(np.int32)
+                        + occ_grid[gx, gy + 1, gz + 1].astype(np.int32)
+                        + occ_grid[gx, gy + 1, gz - 1].astype(np.int32)
                     )
-                    ao_arr = np.maximum(0.72, 1.0 - occ * 0.065).astype(np.float32)
+                    ao_arr = np.maximum(184, 255 - occ * 17).astype(np.float32) * (1.0 / 255.0)
                 elif ny == 0:
-                    ov = occ_grid[gx + nx, gy + 1, gz + nz].astype(np.float32)
-                    fl = occ_grid[gx + nx, gy - 1, gz + nz].astype(np.float32)
-                    ao_arr = (1.0 - ov * 0.12 - fl * 0.06).astype(np.float32)
+                    ov = occ_grid[gx + nx, gy + 1, gz + nz].astype(np.int32)
+                    fl = occ_grid[gx + nx, gy - 1, gz + nz].astype(np.int32)
+                    ao_arr = (255 - ov * 31 - fl * 15).astype(np.float32) * (1.0 / 255.0)
                 else:
-                    ao_arr = np.full(k, 0.88, dtype=np.float32)
+                    ao_arr = np.full(k, 224.0 / 255.0, dtype=np.float32)
                 ao_parts.append(ao_arr)
                 continue
 
@@ -1285,68 +1425,69 @@ class ChunkedVoxelWorld:
         max_distance: float = 8.0,
         skip_non_solid: bool = True,
     ) -> VoxelHit | None:
-        if not self.chunks:
-            return None
+        with self._lock:
+            if not self.chunks:
+                return None
 
-        ox, oy, oz = float(origin[0]), float(origin[1]), float(origin[2])
-        dx, dy, dz = float(direction[0]), float(direction[1]), float(direction[2])
-        length = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if length < 1e-8:
-            return None
-        dx, dy, dz = dx / length, dy / length, dz / length
+            ox, oy, oz = float(origin[0]), float(origin[1]), float(origin[2])
+            dx, dy, dz = float(direction[0]), float(direction[1]), float(direction[2])
+            length = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if length < 1e-8 or not math.isfinite(length):
+                return None
+            dx, dy, dz = dx / length, dy / length, dz / length
 
-        vx, vy, vz = math.floor(ox), math.floor(oy), math.floor(oz)
-        step_x = 1 if dx > 0 else (-1 if dx < 0 else 0)
-        step_y = 1 if dy > 0 else (-1 if dy < 0 else 0)
-        step_z = 1 if dz > 0 else (-1 if dz < 0 else 0)
+            vx, vy, vz = math.floor(ox), math.floor(oy), math.floor(oz)
+            step_x = 1 if dx > 0 else (-1 if dx < 0 else 0)
+            step_y = 1 if dy > 0 else (-1 if dy < 0 else 0)
+            step_z = 1 if dz > 0 else (-1 if dz < 0 else 0)
 
-        t_delta_x = abs(1.0 / dx) if abs(dx) > 1e-8 else float("inf")
-        t_delta_y = abs(1.0 / dy) if abs(dy) > 1e-8 else float("inf")
-        t_delta_z = abs(1.0 / dz) if abs(dz) > 1e-8 else float("inf")
+            t_delta_x = abs(1.0 / dx) if abs(dx) > 1e-8 else float("inf")
+            t_delta_y = abs(1.0 / dy) if abs(dy) > 1e-8 else float("inf")
+            t_delta_z = abs(1.0 / dz) if abs(dz) > 1e-8 else float("inf")
 
-        t_max_x = ((vx + 1.0 - ox) if step_x > 0 else (ox - vx)) * t_delta_x if step_x != 0 else float("inf")
-        t_max_y = ((vy + 1.0 - oy) if step_y > 0 else (oy - vy)) * t_delta_y if step_y != 0 else float("inf")
-        t_max_z = ((vz + 1.0 - oz) if step_z > 0 else (oz - vz)) * t_delta_z if step_z != 0 else float("inf")
+            t_max_x = ((vx + 1.0 - ox) if step_x > 0 else (ox - vx)) * t_delta_x if step_x != 0 else float("inf")
+            t_max_y = ((vy + 1.0 - oy) if step_y > 0 else (oy - vy)) * t_delta_y if step_y != 0 else float("inf")
+            t_max_z = ((vz + 1.0 - oz) if step_z > 0 else (oz - vz)) * t_delta_z if step_z != 0 else float("inf")
 
-        dist = 0.0
-        last_normal = (0, 1, 0)
-        get_block = self.get_block
+            dist = 0.0
+            last_normal = (0, 1, 0)
+            get_block = self.get_block
 
-        while dist <= max_distance:
-            mat = get_block(vx, vy, vz)
-            if mat is not None:
-                is_solid = mat.solid if isinstance(mat, VoxelMaterial) else True
-                if is_solid or not skip_non_solid:
-                    adj = (vx + last_normal[0], vy + last_normal[1], vz + last_normal[2])
-                    hit_rgb = mat.color_for_normal(last_normal) if isinstance(mat, VoxelMaterial) else mat
-                    return VoxelHit(
-                        block_pos=(vx, vy, vz),
-                        face_normal=last_normal,
-                        adjacent_pos=adj,
-                        distance=dist,
-                        color=hit_rgb,
-                    )
+            while dist <= max_distance:
+                mat = get_block(vx, vy, vz)
+                if mat is not None:
+                    is_solid = mat.solid if isinstance(mat, VoxelMaterial) else True
+                    if is_solid or not skip_non_solid:
+                        adj = (vx + last_normal[0], vy + last_normal[1], vz + last_normal[2])
+                        hit_rgb = mat.color_for_normal(last_normal) if isinstance(mat, VoxelMaterial) else mat
+                        return VoxelHit(
+                            block_pos=(vx, vy, vz),
+                            face_normal=last_normal,
+                            adjacent_pos=adj,
+                            distance=dist,
+                            color=hit_rgb,
+                        )
 
-            if t_max_x < t_max_y:
-                if t_max_x < t_max_z:
-                    vx += step_x
-                    dist = t_max_x
-                    t_max_x += t_delta_x
-                    last_normal = (-step_x, 0, 0)
+                if t_max_x < t_max_y:
+                    if t_max_x < t_max_z:
+                        vx += step_x
+                        dist = t_max_x
+                        t_max_x += t_delta_x
+                        last_normal = (-step_x, 0, 0)
+                    else:
+                        vz += step_z
+                        dist = t_max_z
+                        t_max_z += t_delta_z
+                        last_normal = (0, 0, -step_z)
                 else:
-                    vz += step_z
-                    dist = t_max_z
-                    t_max_z += t_delta_z
-                    last_normal = (0, 0, -step_z)
-            else:
-                if t_max_y < t_max_z:
-                    vy += step_y
-                    dist = t_max_y
-                    t_max_y += t_delta_y
-                    last_normal = (0, -step_y, 0)
-                else:
-                    vz += step_z
-                    dist = t_max_z
-                    t_max_z += t_delta_z
-                    last_normal = (0, 0, -step_z)
-        return None
+                    if t_max_y < t_max_z:
+                        vy += step_y
+                        dist = t_max_y
+                        t_max_y += t_delta_y
+                        last_normal = (0, -step_y, 0)
+                    else:
+                        vz += step_z
+                        dist = t_max_z
+                        t_max_z += t_delta_z
+                        last_normal = (0, 0, -step_z)
+            return None

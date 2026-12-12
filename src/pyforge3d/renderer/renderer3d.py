@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import math
 import threading
-from typing import Any
+from typing import Any, Sequence
 import weakref
 import numpy as np
 import pygame
@@ -69,11 +69,6 @@ class Renderer3D:
         self._render_lock = threading.RLock()
         self._native_ctx: int | None = None
         self._ctx_finalizer: weakref.finalize | None = None
-        if HAS_NATIVE_RASTERIZER and NATIVE_LIB is not None and hasattr(NATIVE_LIB, "pf3d_context_create"):
-            ctx = NATIVE_LIB.pf3d_context_create()
-            if ctx:
-                self._native_ctx = int(ctx)
-                self._ctx_finalizer = weakref.finalize(self, NATIVE_LIB.pf3d_context_destroy, ctx)
 
         self.width = max(1, int(width))
         self.height = max(1, int(height))
@@ -84,11 +79,13 @@ class Renderer3D:
         self.render_scale: float = max(0.2, min(1.0, float(render_scale)))
         self.texture_lod_distance: float = max(4.0, float(texture_lod_distance))
         self.use_native: bool = bool(use_native)
+        if self.native_active:
+            self._ensure_native_ctx()
         self.chunk_rebuild_budget_ms: float | None = None
         self.dynamic_lights: list[PointLight] = []
         self._dyn_light_buf: np.ndarray = np.empty((32, 9), dtype=np.float32)
         self.last_rendered_faces: int = 0
-        self._sky_cache_key = None
+        self._sky_cache_key: tuple[Any, ...] | None = None
         self._sky_cache_surf: pygame.Surface | None = None
         self._rasterizer: SoftwareTexturedRasterizer | None = None
         self._empty_atlas: TextureAtlas = TextureAtlas()
@@ -105,12 +102,23 @@ class Renderer3D:
         self._c_is_tr: np.ndarray = np.empty((0,), dtype=np.uintp)
         self._c_counts: np.ndarray = np.empty((0,), dtype=np.int32)
 
+    def _ensure_native_ctx(self) -> int | None:
+        if self._native_ctx is not None:
+            return self._native_ctx
+        if HAS_NATIVE_RASTERIZER and NATIVE_LIB is not None and hasattr(NATIVE_LIB, "pf3d_context_create"):
+            ctx = NATIVE_LIB.pf3d_context_create()
+            if ctx:
+                self._native_ctx = int(ctx)
+                self._ctx_finalizer = weakref.finalize(self, NATIVE_LIB.pf3d_context_destroy, ctx)
+        return self._native_ctx
+
     def close(self) -> None:
         """Release any native C99 rendering context held by this Renderer3D instance."""
-        if self._ctx_finalizer is not None:
-            self._ctx_finalizer()
-            self._ctx_finalizer = None
-        self._native_ctx = None
+        with self._render_lock:
+            if self._ctx_finalizer is not None:
+                self._ctx_finalizer()
+                self._ctx_finalizer = None
+            self._native_ctx = None
 
     def _sync_viewport(self, screen: pygame.Surface) -> tuple[int, int]:
         scr_w, scr_h = screen.get_size()
@@ -227,20 +235,39 @@ class Renderer3D:
                 lights,
                 key=lambda pl: (float(pl.position[0]) - cx) ** 2 + (float(pl.position[1]) - cy) ** 2 + (float(pl.position[2]) - cz) ** 2,
             )[:32]
-        n = len(lights)
+        n = 0
         buf = self._dyn_light_buf
-        for i, pl in enumerate(lights):
-            buf[i, 0] = float(pl.position[0])
-            buf[i, 1] = float(pl.position[1])
-            buf[i, 2] = float(pl.position[2])
-            buf[i, 3] = float(pl.intensity)
-            r = max(0.5, float(getattr(pl, "radius", 14.0)))
-            buf[i, 4] = r * r
-            buf[i, 5] = float(pl.attenuation)
+        for pl in lights:
+            px = float(pl.position[0])
+            py = float(pl.position[1])
+            pz = float(pl.position[2])
+            inten = float(pl.intensity)
+            rad_raw = float(getattr(pl, "radius", 14.0))
+            atten = float(pl.attenuation)
+            if not (
+                math.isfinite(px)
+                and math.isfinite(py)
+                and math.isfinite(pz)
+                and math.isfinite(inten)
+                and math.isfinite(rad_raw)
+                and math.isfinite(atten)
+            ):
+                continue
             col = getattr(pl, "color", (255, 255, 255))
-            buf[i, 6] = float(col[0]) / 255.0
-            buf[i, 7] = float(col[1]) / 255.0
-            buf[i, 8] = float(col[2]) / 255.0
+            cr, cg, cb = float(col[0]), float(col[1]), float(col[2])
+            if not (math.isfinite(cr) and math.isfinite(cg) and math.isfinite(cb)):
+                continue
+            buf[n, 0] = px
+            buf[n, 1] = py
+            buf[n, 2] = pz
+            buf[n, 3] = inten
+            r = max(0.5, rad_raw)
+            buf[n, 4] = r * r
+            buf[n, 5] = atten
+            buf[n, 6] = cr / 255.0
+            buf[n, 7] = cg / 255.0
+            buf[n, 8] = cb / 255.0
+            n += 1
         return n, buf
 
     @staticmethod
@@ -362,8 +389,7 @@ class Renderer3D:
     def _extract_light_params(self) -> tuple[int, float, float, float, float, float, float, float, float, float]:
         if isinstance(self.light, PointLight):
             col = getattr(self.light, "color", (255, 255, 255))
-            return (
-                1,
+            vals = (
                 float(self.light.position[0]),
                 float(self.light.position[1]),
                 float(self.light.position[2]),
@@ -374,9 +400,11 @@ class Renderer3D:
                 float(col[1]) / 255.0,
                 float(col[2]) / 255.0,
             )
+            if all(math.isfinite(v) for v in vals):
+                return (1, *vals)
+            return (0, 0.0, 1.0, 0.0, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0)
         tl = self.light.to_light_dir
-        return (
-            0,
+        vals = (
             float(tl[0]),
             float(tl[1]),
             float(tl[2]),
@@ -387,6 +415,29 @@ class Renderer3D:
             1.0,
             1.0,
         )
+        if all(math.isfinite(v) for v in vals):
+            return (0, *vals)
+        return (0, 0.0, 1.0, 0.0, 0.35, 0.0, 0.0, 1.0, 1.0, 1.0)
+
+    def _fog_params(self) -> tuple[bool, float, float, float, float, float]:
+        if (
+            self.fog.enabled
+            and math.isfinite(self.fog.near)
+            and math.isfinite(self.fog.far)
+            and math.isfinite(float(self.fog.color[0]))
+            and math.isfinite(float(self.fog.color[1]))
+            and math.isfinite(float(self.fog.color[2]))
+        ):
+            fog_span = max(1e-5, float(self.fog.far) - float(self.fog.near))
+            return (
+                True,
+                float(self.fog.near),
+                1.0 / fog_span,
+                float(self.fog.color[0]),
+                float(self.fog.color[1]),
+                float(self.fog.color[2]),
+            )
+        return (False, 0.0, 1.0, 0.0, 0.0, 0.0)
 
     def _prepare_scene_and_overlays(
         self,
@@ -412,12 +463,7 @@ class Renderer3D:
         total_faces = 0
 
         light_type, lx, ly, lz, l_ambient, l_diffuse, l_atten, l_cr, l_cg, l_cb = self._extract_light_params()
-        fog_enabled = self.fog.enabled
-        fog_near = self.fog.near
-        fog_inv_span = 1.0 / max(1e-5, self.fog.far - self.fog.near)
-        fog_r = float(self.fog.color[0])
-        fog_g = float(self.fog.color[1])
-        fog_b = float(self.fog.color[2])
+        fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b = self._fog_params()
         near_safe = near_z * 0.5
 
         if scene is not None and scene.meshes:
@@ -469,6 +515,7 @@ class Renderer3D:
                 use_vec = False
                 normals_w_list: list[list[float]] = []
                 centers_w_list: list[list[float]] = []
+                active_indices: Sequence[int]
                 if len(faces_seq) >= 32:
                     try:
                         faces_arr = np.asarray(faces_seq, dtype=np.int32)
@@ -644,7 +691,7 @@ class Renderer3D:
                         u_a = np.ascontiguousarray(f_uv[:, 0], dtype=np.float32)
                         v_a = np.ascontiguousarray(f_uv[:, 1], dtype=np.float32)
                         is_tr_m = (mesh_alp < 255) or f_tex.has_cutout
-                        entry_m = (
+                        entry_tex: tuple[Any, ...] = (
                             d_val,
                             px_a,
                             py_a,
@@ -665,11 +712,11 @@ class Renderer3D:
                             is_wire,
                         )
                         if is_tr_m:
-                            tr_polys.append(entry_m)
+                            tr_polys.append(entry_tex)
                         else:
-                            opaque_polys.append(entry_m)
+                            opaque_polys.append(entry_tex)
                     else:
-                        entry_m = (
+                        entry_solid: tuple[Any, ...] = (
                             d_val,
                             px_a,
                             py_a,
@@ -690,9 +737,9 @@ class Renderer3D:
                             is_wire,
                         )
                         if mesh_alp < 255 and not painter_mode:
-                            tr_polys.append(entry_m)
+                            tr_polys.append(entry_solid)
                         else:
-                            opaque_polys.append(entry_m)
+                            opaque_polys.append(entry_solid)
                     total_faces += 1
 
         if block_overlays and not painter_mode:
@@ -787,13 +834,7 @@ class Renderer3D:
         view_mat = np.ascontiguousarray(camera.get_view_matrix_3x3(), dtype=np.float32)
         near_z = camera.near
         far_z = camera.far
-        fog_enabled = self.fog.enabled
-        fog_near = self.fog.near
-        fog_span = max(1e-5, self.fog.far - self.fog.near)
-        fog_inv_span = 1.0 / fog_span
-        fog_r = float(self.fog.color[0])
-        fog_g = float(self.fog.color[1])
-        fog_b = float(self.fog.color[2])
+        fog_enabled, fog_near, fog_inv_span, fog_r, fog_g, fog_b = self._fog_params()
         lod_dist = self.texture_lod_distance
 
         shifts = surf.get_shifts()
@@ -908,6 +949,8 @@ class Renderer3D:
         a_w_ptr = atlas.widths.ctypes.data
         a_h_ptr = atlas.heights.ctypes.data
         a_cut_ptr = atlas.has_cutout.ctypes.data
+        n_textures = int(len(atlas.widths))
+        native_ctx = self._ensure_native_ctx()
 
         surf_buf = surf.get_buffer()
         fb_arr = np.frombuffer(surf_buf, dtype=np.uint8)
@@ -917,14 +960,14 @@ class Renderer3D:
 
             # Pass 1: Visible Voxel Chunks (opaque pass only if Scene3D/decals are present)
             if n_chunks > 0:
-                use_ctx = self._native_ctx is not None
-                if use_ctx:
+                chunk_call_args: tuple[Any, ...]
+                if native_ctx is not None:
                     render_chunks_fn = (
                         NATIVE_LIB.pf3d_render_voxel_chunks_opaque_ctx
                         if has_scene_draw
                         else NATIVE_LIB.pf3d_render_voxel_chunks_ctx
                     )
-                    chunk_call_args = (self._native_ctx,)
+                    chunk_call_args = (native_ctx,)
                 else:
                     render_chunks_fn = (
                         NATIVE_LIB.pf3d_render_voxel_chunks_opaque
@@ -958,6 +1001,7 @@ class Renderer3D:
                     1 if fog_enabled else 0, float(fog_near), float(fog_inv_span),
                     fog_r, fog_g, fog_b,
                     a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
+                    n_textures,
                     1,  # parallel Z-buffer clear across threads!
                     int(n_dyn_lights),
                     dyn_buf.ctypes.data if n_dyn_lights > 0 else 0,
@@ -966,26 +1010,22 @@ class Renderer3D:
             else:
                 NATIVE_LIB.pf3d_clear_zbuf(z_ptr, rast.z_buf.size)
 
-            # Pass 2: Scene3D Opaque Meshes (Dropped items, entities, custom 3D models)
+            # Pass 2: Scene3D Opaque Meshes (batched single C99 call when >= 2 polys)
             if mesh_polys:
                 mesh_polys.sort(key=lambda e: e[0])
-                for _, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in mesh_polys:
-                    NATIVE_LIB.pf3d_rasterize_polygon(
-                        fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
-                        px_a.ctypes.data, py_a.ctypes.data, iz_a.ctypes.data,
-                        u_a.ctypes.data if u_a is not None else 0,
-                        v_a.ctypes.data if v_a is not None else 0,
-                        len(px_a), tid, sh_r, sh_g, sh_b, ff,
-                        fog_r, fog_g, fog_b, sr, sg, sb, alp,
-                        a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
-                    )
+                self._submit_native_poly_batch(
+                    mesh_polys, fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                    fog_r, fog_g, fog_b,
+                    a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr, n_textures,
+                )
 
             # Pass 3: Translucent Voxels, Translucent Meshes & Voxel Block Overlays (interleaved far-to-near)
             if n_chunks > 0 and has_scene_draw:
                 tr_cursor = 0
-                if self._native_ctx is not None:
+                tr_prefix: tuple[Any, ...]
+                if native_ctx is not None:
                     tr_fn = NATIVE_LIB.pf3d_render_voxel_translucent_range_ctx
-                    tr_prefix = (self._native_ctx,)
+                    tr_prefix = (native_ctx,)
                 else:
                     tr_fn = NATIVE_LIB.pf3d_render_voxel_translucent_range
                     tr_prefix = ()
@@ -1008,6 +1048,7 @@ class Renderer3D:
                             len(px_a), tid, sh_r, sh_g, sh_b, ff,
                             fog_r, fog_g, fog_b, sr, sg, sb, alp,
                             a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
+                            n_textures,
                         )
                 tr_fn(
                     *tr_prefix,
@@ -1017,25 +1058,40 @@ class Renderer3D:
                 )
             elif straddle_tr:
                 straddle_tr.sort(key=lambda e: e[0], reverse=True)
-                for _, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ in straddle_tr:
-                    NATIVE_LIB.pf3d_rasterize_polygon(
-                        fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
-                        px_a.ctypes.data, py_a.ctypes.data, iz_a.ctypes.data,
-                        u_a.ctypes.data if u_a is not None else 0,
-                        v_a.ctypes.data if v_a is not None else 0,
-                        len(px_a), tid, sh_r, sh_g, sh_b, ff,
-                        fog_r, fog_g, fog_b, sr, sg, sb, alp,
-                        a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
-                    )
+                self._submit_native_poly_batch(
+                    straddle_tr, fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                    fog_r, fog_g, fog_b,
+                    a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr, n_textures,
+                )
 
-            # Pass 4: Z-tested mesh wireframes & outline edges
+            # Pass 4: Z-tested mesh wireframes & outline edges (batched single C99 call)
             if line_entries:
-                for x0, y0, iz0, x1, y1, iz1, er, eg, eb in line_entries:
+                n_lines = len(line_entries)
+                if n_lines == 1:
+                    x0, y0, iz0, x1, y1, iz1, er, eg, eb = line_entries[0]
                     NATIVE_LIB.pf3d_draw_line_z(
                         fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
                         float(x0), float(y0), float(iz0),
                         float(x1), float(y1), float(iz1),
                         int(er), int(eg), int(eb),
+                        0.004, 1e-4,
+                    )
+                else:
+                    lines_arr = np.empty((n_lines, 6), dtype=np.float32)
+                    cols_arr = np.empty((n_lines, 3), dtype=np.uint8)
+                    for i, (x0, y0, iz0, x1, y1, iz1, er, eg, eb) in enumerate(line_entries):
+                        lines_arr[i, 0] = x0
+                        lines_arr[i, 1] = y0
+                        lines_arr[i, 2] = iz0
+                        lines_arr[i, 3] = x1
+                        lines_arr[i, 4] = y1
+                        lines_arr[i, 5] = iz1
+                        cols_arr[i, 0] = er
+                        cols_arr[i, 1] = eg
+                        cols_arr[i, 2] = eb
+                    NATIVE_LIB.pf3d_draw_lines_z_batch(
+                        fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                        n_lines, lines_arr.ctypes.data, cols_arr.ctypes.data,
                         0.004, 1e-4,
                     )
         finally:
@@ -1053,6 +1109,98 @@ class Renderer3D:
 
         self.last_rendered_faces = total_faces
         return total_faces
+
+    def _submit_native_poly_batch(
+        self,
+        polys: list[tuple],
+        fb_ptr: int,
+        pitch: int,
+        z_ptr: int,
+        rw: int,
+        rh: int,
+        r_off: int,
+        g_off: int,
+        b_off: int,
+        fog_r: float,
+        fog_g: float,
+        fog_b: float,
+        a_rgb_ptr: int,
+        a_alp_ptr: int,
+        a_off_ptr: int,
+        a_w_ptr: int,
+        a_h_ptr: int,
+        a_cut_ptr: int,
+        n_textures: int,
+    ) -> None:
+        assert NATIVE_LIB is not None
+        n_polys = len(polys)
+        if n_polys == 0:
+            return
+        if n_polys == 1:
+            _, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _ = polys[0]
+            NATIVE_LIB.pf3d_rasterize_polygon(
+                fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+                px_a.ctypes.data, py_a.ctypes.data, iz_a.ctypes.data,
+                u_a.ctypes.data if u_a is not None else 0,
+                v_a.ctypes.data if v_a is not None else 0,
+                len(px_a), tid, sh_r, sh_g, sh_b, ff,
+                fog_r, fog_g, fog_b, sr, sg, sb, alp,
+                a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
+                n_textures,
+            )
+            return
+
+        total_verts = sum(len(p[1]) for p in polys)
+        px_all = np.empty((total_verts,), dtype=np.float32)
+        py_all = np.empty((total_verts,), dtype=np.float32)
+        iz_all = np.empty((total_verts,), dtype=np.float32)
+        u_all = np.zeros((total_verts,), dtype=np.float32)
+        v_all = np.zeros((total_verts,), dtype=np.float32)
+        vert_offsets = np.empty((n_polys,), dtype=np.int32)
+        vert_counts = np.empty((n_polys,), dtype=np.int32)
+        tids = np.empty((n_polys,), dtype=np.int32)
+        has_uv = np.zeros((n_polys,), dtype=np.uint8)
+        shades_rgb = np.empty((n_polys, 3), dtype=np.float32)
+        fog_fs = np.empty((n_polys,), dtype=np.float32)
+        solid_rgb = np.empty((n_polys, 3), dtype=np.uint8)
+        alphas = np.empty((n_polys,), dtype=np.uint8)
+
+        cursor = 0
+        for i, (_, px_a, py_a, iz_a, u_a, v_a, _, tid, sh_r, sh_g, sh_b, ff, sr, sg, sb, alp, _, _) in enumerate(polys):
+            nv = len(px_a)
+            end = cursor + nv
+            px_all[cursor:end] = px_a
+            py_all[cursor:end] = py_a
+            iz_all[cursor:end] = iz_a
+            if u_a is not None and v_a is not None:
+                u_all[cursor:end] = u_a
+                v_all[cursor:end] = v_a
+                has_uv[i] = 1
+            vert_offsets[i] = cursor
+            vert_counts[i] = nv
+            tids[i] = tid
+            shades_rgb[i, 0] = sh_r
+            shades_rgb[i, 1] = sh_g
+            shades_rgb[i, 2] = sh_b
+            fog_fs[i] = ff
+            solid_rgb[i, 0] = sr
+            solid_rgb[i, 1] = sg
+            solid_rgb[i, 2] = sb
+            alphas[i] = alp
+            cursor = end
+
+        NATIVE_LIB.pf3d_rasterize_polygons_batch(
+            fb_ptr, pitch, z_ptr, rw, rh, r_off, g_off, b_off,
+            n_polys,
+            px_all.ctypes.data, py_all.ctypes.data, iz_all.ctypes.data,
+            u_all.ctypes.data, v_all.ctypes.data,
+            vert_offsets.ctypes.data, vert_counts.ctypes.data, tids.ctypes.data, has_uv.ctypes.data,
+            shades_rgb.ctypes.data, fog_fs.ctypes.data,
+            fog_r, fog_g, fog_b,
+            solid_rgb.ctypes.data, alphas.ctypes.data,
+            a_rgb_ptr, a_alp_ptr, a_off_ptr, a_w_ptr, a_h_ptr, a_cut_ptr,
+            n_textures,
+        )
 
     def _render_scene_textured_numpy(
         self,
@@ -1099,7 +1247,7 @@ class Renderer3D:
                 voxel_world, cam_pos, view_mat, near_z, far_z, half_w, half_h, proj_scale
             )
             quads_w = data["quads"]
-            if len(quads_w) > 0:
+            if len(quads_w) > 0 and np.all(np.isfinite(quads_w)):
                 normals_w = data["normals"]
                 colors_w = data["colors"]
                 textures_w = data["textures"]
@@ -1489,6 +1637,8 @@ class Renderer3D:
             painter_mode=True,
         )
         for d_val, px_a, py_a, _, _, _, _, _, _, _, _, _, sr, sg, sb, _, outline_c, is_wire in sc_op:
+            if not (np.all(np.isfinite(px_a)) and np.all(np.isfinite(py_a))):
+                continue
             pts = [
                 (int(round(px)), int(round(py)))
                 for px, py in zip(px_a.tolist(), py_a.tolist())
@@ -1574,6 +1724,38 @@ class Renderer3D:
             sy1 = half_h - (float(p1[1]) / z1) * scale
             if not (math.isfinite(sx0) and math.isfinite(sy0) and math.isfinite(sx1) and math.isfinite(sy1)):
                 continue
-            s0 = (int(round(sx0)), int(round(sy0)))
-            s1 = (int(round(sx1)), int(round(sy1)))
+            # 2D Liang-Barsky screen clipping prevents overflow on extreme near-plane angles
+            ldx = sx1 - sx0
+            ldy = sy1 - sy0
+            lt0, lt1 = 0.0, 1.0
+            max_sx = float(max(0, scr_w - 1))
+            max_sy = float(max(0, scr_h - 1))
+            clipped_out = False
+            for lp, lq in ((-ldx, sx0), (ldx, max_sx - sx0), (-ldy, sy0), (ldy, max_sy - sy0)):
+                if abs(lp) < 1e-9:
+                    if lq < 0.0:
+                        clipped_out = True
+                        break
+                else:
+                    lr = lq / lp
+                    if lp < 0.0:
+                        if lr > lt1:
+                            clipped_out = True
+                            break
+                        if lr > lt0:
+                            lt0 = lr
+                    else:
+                        if lr < lt0:
+                            clipped_out = True
+                            break
+                        if lr < lt1:
+                            lt1 = lr
+            if clipped_out:
+                continue
+            cx0 = sx0 + lt0 * ldx
+            cy0 = sy0 + lt0 * ldy
+            cx1 = sx0 + lt1 * ldx
+            cy1 = sy0 + lt1 * ldy
+            s0 = (int(round(cx0)), int(round(cy0)))
+            s1 = (int(round(cx1)), int(round(cy1)))
             pygame.draw.line(screen, color, s0, s1, width)

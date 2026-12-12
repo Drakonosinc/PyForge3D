@@ -14,11 +14,11 @@ import tempfile
 import time
 import uuid
 import warnings
-from typing import Iterator
+from typing import Any, Iterator
 
 _logger = logging.getLogger("pyforge3d.native")
 
-NATIVE_ABI_VERSION: int = 2
+NATIVE_ABI_VERSION: int = 3
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 _C_SOURCE = os.path.join(_DIR, "_native_rasterizer.c")
@@ -58,6 +58,13 @@ def _get_cache_dir() -> str:
 
 def _get_cache_lib_path() -> str:
     return os.path.join(_get_cache_dir(), _LIB_NAME)
+
+
+def _get_temp_cache_lib_path() -> str | None:
+    try:
+        return os.path.join(tempfile.gettempdir(), "pyforge3d_cache", _LIB_NAME)
+    except Exception:
+        return None
 
 
 _CACHE_LIB_PATH: str = _get_cache_lib_path()
@@ -123,7 +130,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.pf3d_mesh_chunk_greedy.restype = ctypes.c_int
 
-    _render_chunk_args = [
+    _render_chunk_args: list[Any] = [
         c_u8_p, ctypes.c_int,                       # fb_bgra, pitch_bytes
         c_f32_p,                                    # z_buf
         ctypes.c_int, ctypes.c_int,                 # width, height
@@ -145,6 +152,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_float, ctypes.c_float, ctypes.c_float,  # fog_r, fog_g, fog_b
         c_u8_p, c_u8_p,                             # atlas_rgb, atlas_alpha
         c_i32_p, c_i32_p, c_i32_p, c_u8_p,          # tex_offsets, widths, heights, cutout
+        ctypes.c_int,                               # n_textures
         ctypes.c_int,                               # clear_z
         ctypes.c_int, c_f32_p,                      # n_dyn_lights, dyn_lights
     ]
@@ -160,7 +168,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pf3d_render_voxel_chunks_opaque_ctx.argtypes = [c_ctx_p, *_render_chunk_args]
     lib.pf3d_render_voxel_chunks_opaque_ctx.restype = ctypes.c_int
 
-    _tr_range_args = [
+    _tr_range_args: list[Any] = [
         c_u8_p, ctypes.c_int,                       # fb_bgra, pitch_bytes
         c_f32_p,                                    # z_buf
         ctypes.c_int, ctypes.c_int,                 # width, height
@@ -189,8 +197,26 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
         c_u8_p, c_u8_p,
         c_i32_p, c_i32_p, c_i32_p, c_u8_p,
+        ctypes.c_int,
     ]
     lib.pf3d_rasterize_polygon.restype = None
+
+    lib.pf3d_rasterize_polygons_batch.argtypes = [
+        c_u8_p, ctypes.c_int,
+        c_f32_p,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int,
+        c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_f32_p,
+        c_i32_p, c_i32_p, c_i32_p, c_u8_p,
+        c_f32_p, c_f32_p,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        c_u8_p, c_u8_p,
+        c_u8_p, c_u8_p,
+        c_i32_p, c_i32_p, c_i32_p, c_u8_p,
+        ctypes.c_int,
+    ]
+    lib.pf3d_rasterize_polygons_batch.restype = None
 
     lib.pf3d_draw_line_z.argtypes = [
         c_u8_p, ctypes.c_int,
@@ -203,6 +229,17 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_float, ctypes.c_float,
     ]
     lib.pf3d_draw_line_z.restype = None
+
+    lib.pf3d_draw_lines_z_batch.argtypes = [
+        c_u8_p, ctypes.c_int,
+        c_f32_p,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int,
+        c_f32_p, c_u8_p,
+        ctypes.c_float, ctypes.c_float,
+    ]
+    lib.pf3d_draw_lines_z_batch.restype = None
     return lib
 
 
@@ -211,7 +248,7 @@ def _is_fresh(path: str) -> bool:
         if not os.path.isfile(path) or os.path.getsize(path) <= 0:
             return False
         if os.path.basename(path) == _PREBUILT_LIB_NAME and os.path.exists(_C_SOURCE):
-            return os.path.getmtime(path) >= os.path.getmtime(_C_SOURCE)
+            return os.path.getmtime(path) + 2.0 >= os.path.getmtime(_C_SOURCE)
         return os.path.basename(path) == _LIB_NAME or not os.path.exists(_C_SOURCE)
     except OSError:
         return False
@@ -230,11 +267,15 @@ def _probe_writable_dir(directory: str) -> bool:
 
 
 def _select_writable_output_path() -> str | None:
-    candidates = [
-        _DIR,
-        _get_cache_dir(),
-        os.path.join(tempfile.gettempdir(), "pyforge3d_cache"),
-    ]
+    candidates: list[str] = [_DIR]
+    try:
+        candidates.append(_get_cache_dir())
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(tempfile.gettempdir(), "pyforge3d_cache"))
+    except Exception:
+        pass
     for directory in candidates:
         if _probe_writable_dir(directory):
             return os.path.join(directory, _LIB_NAME)
@@ -281,8 +322,10 @@ def build_native_rasterizer(force: bool = False) -> bool:
     `False` if no C compiler is available or no writable directory exists (pure-NumPy fallback stays active).
     """
     global NATIVE_BUILD_ERROR, _ACTIVE_LIB_PATH
+    temp_cache_path = _get_temp_cache_lib_path()
+    candidates = [c for c in (_LIB_PATH, _CACHE_LIB_PATH, temp_cache_path, _PREBUILT_LIB_PATH) if c]
     if not force:
-        for candidate in (_LIB_PATH, _CACHE_LIB_PATH, _PREBUILT_LIB_PATH):
+        for candidate in candidates:
             if _is_fresh(candidate):
                 _ACTIVE_LIB_PATH = candidate
                 NATIVE_BUILD_ERROR = None
@@ -313,7 +356,8 @@ def build_native_rasterizer(force: bool = False) -> bool:
 
     with _build_file_lock(lock_path, timeout=min(30.0, timeout_s)):
         if not force:
-            for candidate in (_LIB_PATH, _CACHE_LIB_PATH, out_path, _PREBUILT_LIB_PATH):
+            lock_candidates = [c for c in (_LIB_PATH, _CACHE_LIB_PATH, temp_cache_path, out_path, _PREBUILT_LIB_PATH) if c]
+            for candidate in lock_candidates:
                 if _is_fresh(candidate):
                     _ACTIVE_LIB_PATH = candidate
                     NATIVE_BUILD_ERROR = None
@@ -351,7 +395,7 @@ def build_native_rasterizer(force: bool = False) -> bool:
                 try:
                     os.replace(tmp_out, out_path)
                     _ACTIVE_LIB_PATH = out_path
-                except PermissionError:
+                except OSError:
                     # On Windows, an existing DLL may currently be mapped by another process or this process.
                     if not force and _is_fresh(out_path):
                         _ACTIVE_LIB_PATH = out_path
@@ -427,14 +471,32 @@ def _load_native_lib() -> ctypes.CDLL | None:
         NATIVE_BUILD_ERROR = "Disabled via PYFORGE3D_NATIVE environment variable."
         return None
 
-    for candidate in (_LIB_PATH, _CACHE_LIB_PATH, _PREBUILT_LIB_PATH):
+    override_path = os.environ.get("PYFORGE3D_NATIVE_LIB", "").strip()
+    if override_path:
+        loaded = _try_load(override_path)
+        if loaded is not None:
+            _ACTIVE_LIB_PATH = override_path
+            return loaded
+        reason = NATIVE_BUILD_ERROR or f"Failed to load PYFORGE3D_NATIVE_LIB={override_path!r}"
+        warnings.warn(
+            f"PyForge3D native C99 rasterizer unavailable ({reason}); falling back to pure-NumPy backend.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+    temp_cache_path = _get_temp_cache_lib_path()
+    candidates = [c for c in (_LIB_PATH, _CACHE_LIB_PATH, temp_cache_path, _PREBUILT_LIB_PATH) if c]
+    had_fresh_load_failure = False
+    for candidate in candidates:
         if _is_fresh(candidate):
             loaded = _try_load(candidate)
             if loaded is not None:
                 _ACTIVE_LIB_PATH = candidate
                 return loaded
+            had_fresh_load_failure = True
 
-    if build_native_rasterizer(force=True):
+    if build_native_rasterizer(force=had_fresh_load_failure):
         loaded = _try_load(_ACTIVE_LIB_PATH)
         if loaded is not None:
             return loaded
