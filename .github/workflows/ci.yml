@@ -57,14 +57,8 @@ jobs:
         env:
           SDL_VIDEODRIVER: dummy
         run: |
-          env PATH="$PWD/.venv_noc/bin" sh -c '
-            if command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1 || command -v cc >/dev/null 2>&1; then
-              echo "Unexpected C compiler on PATH"
-              exit 1
-            fi
-          '
           env PATH="$PWD/.venv_noc/bin" \
-            .venv_noc/bin/python -c "import pyforge3d; assert not pyforge3d.HAS_NATIVE_RASTERIZER"
+            .venv_noc/bin/python -c "import shutil; assert not any(shutil.which(c) for c in ('gcc', 'clang', 'cc')), 'Unexpected C compiler on PATH'; import pyforge3d; assert not pyforge3d.HAS_NATIVE_RASTERIZER"
           env PATH="$PWD/.venv_noc/bin" \
             .venv_noc/bin/python -m unittest discover -s tests -v
 
